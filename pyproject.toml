@@ -1,0 +1,10 @@
+[project]
+name = "keeparr"
+version = "1.1.0"
+description = "Orthogonal missing-media scheduler and queue self-healer for Sonarr & Radarr"
+requires-python = ">=3.12"
+dependencies = ["requests>=2.32,<3"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
