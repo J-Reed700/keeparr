@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from keeparr.config import Config
@@ -9,21 +10,24 @@ from keeparr.models import ManualImportCandidate, QueueRelease, UnitKind, WorkUn
 
 from .base import (
     ArrClientError,
+    BaseArrAdapter,
     HttpClient,
-    bulk_remove_queue_release,
     fetch_grouped_queue,
     fetch_tag_map,
+    inspect_arr_manual_import,
     parse_iso_epoch,
-    path_inside,
 )
+
+log = logging.getLogger("keeparr.adapters.radarr")
 
 ACTIVE_COMMAND_NAMES = frozenset({"MoviesSearch", "MissingMoviesSearch", "ManualImport"})
 
 
-class RadarrAdapter:
+class RadarrAdapter(BaseArrAdapter):
     """Adapter for Radarr v3+ API."""
 
     name = "radarr"
+    active_command_names = ACTIVE_COMMAND_NAMES
 
     def __init__(self, cfg: Config, http: HttpClient | None = None) -> None:
         self.cfg = cfg
@@ -79,7 +83,8 @@ class RadarrAdapter:
                     "sortDirection": "descending",
                 },
             )
-        except ArrClientError:
+        except ArrClientError as exc:
+            log.warning("radarr cutoff upgrade lookup failed: %s", exc)
             return []
         tag_map = fetch_tag_map(self.http)
         exclude = set(self.cfg.exclude_tags)
@@ -120,54 +125,14 @@ class RadarrAdapter:
             include_unknown_param="includeUnknownMovieItems",
         )
 
-    def list_active_commands(self) -> int:
-        cmds = self.http.get_json("/api/v3/command")
-        return sum(
-            1
-            for c in cmds
-            if c.get("name") in ACTIVE_COMMAND_NAMES and c.get("status") in ("queued", "started")
-        )
-
     def inspect_manual_import(self, release: QueueRelease) -> list[ManualImportCandidate]:
-        if not release.output_path or release.target_id <= 0:
-            return []
-        params = {
-            "folder": release.output_path,
-            "downloadId": release.download_id,
-            "movieId": release.target_id,
-            "filterExistingFiles": "true",
-        }
-        try:
-            items = self.http.get_json("/api/v3/manualimport", params=params)
-        except ArrClientError:
-            return []
-
-        if not isinstance(items, list) or not items:
-            return []
-
-        in_folder = [it for it in items if path_inside(str(it.get("path") or ""), release.output_path)]
-        if not in_folder:
-            return []
-
-        candidates: list[ManualImportCandidate] = []
-        for it in in_folder:
-            movie = it.get("movie") or {}
-            if it.get("rejections") or int(movie.get("id") or 0) != release.target_id:
-                return []
-            candidates.append(
-                ManualImportCandidate(
-                    path=str(it["path"]),
-                    target_id=release.target_id,
-                    season_number=None,
-                    episode_ids=(),
-                    quality=dict(it.get("quality") or {}),
-                    languages=list(it.get("languages") or []),
-                    release_group=it.get("releaseGroup"),
-                    download_id=release.download_id,
-                    indexer_flags=int(it.get("indexerFlags") or 0),
-                )
-            )
-        return candidates
+        return inspect_arr_manual_import(
+            self.http,
+            release,
+            id_param="movieId",
+            entity_key="movie",
+            require_episodes=False,
+        )
 
     def trigger_search(self, unit: WorkUnit) -> dict[str, Any]:
         return self.http.post_json(
@@ -192,22 +157,3 @@ class RadarrAdapter:
             "/api/v3/command",
             {"name": "ManualImport", "files": payload_files, "importMode": "auto"},
         )
-
-    def remove_queue_release(
-        self,
-        release: QueueRelease,
-        *,
-        remove_from_client: bool,
-        blocklist: bool,
-        skip_redownload: bool = True,
-    ) -> None:
-        bulk_remove_queue_release(
-            self.http,
-            release,
-            remove_from_client=remove_from_client,
-            blocklist=blocklist,
-            skip_redownload=skip_redownload,
-        )
-
-    def health(self) -> list[dict[str, Any]]:
-        return self.http.get_json("/api/v3/health")

@@ -1,23 +1,27 @@
-"""Operator CLI (`docker exec keeparr keeparr <command>`)."""
+"""Operator CLI (`keeparr <command>`)."""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 import logging
-import os
 import sys
 
 from keeparr import __version__
 from keeparr.config import Config
 from keeparr.heartbeat import evaluate_health
 from keeparr.runtime import build_ledger, build_runtime, run_once
+from keeparr.views import human_review_items
 
-logging.basicConfig(
-    level=os.environ.get("KEEPARR_LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
 log = logging.getLogger("keeparr.cli")
+
+
+def _configure_logging(level_name: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level_name.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
 
 def cmd_health(cfg: Config) -> int:
@@ -59,7 +63,7 @@ def cmd_status(cfg: Config) -> int:
 
 
 def cmd_plan(cfg: Config) -> int:
-    report = run_once(cfg, apply_override=False)
+    report = run_once(cfg, apply_override=False, read_only=True)
     d = report.to_dict()
     print(
         json.dumps(
@@ -83,7 +87,7 @@ def cmd_review(cfg: Config) -> int:
     """List current human_review queue items cleanly for operator action."""
     with build_ledger(cfg) as ledger:
         report = ledger.load_json("last_report") or {}
-    items = [t for t in (report.get("triage_actions") or []) if t.get("kind") == "human_review"]
+    items = human_review_items(report)
     if not items:
         print("No human_review items — queue is clean.")
         return 0
@@ -98,33 +102,37 @@ def cmd_review(cfg: Config) -> int:
 
 def cmd_dismiss(cfg: Config, download_id: str, *, blocklist: bool, remove_from_client: bool) -> int:
     """Remove a specific queue release by download_id (prefix match supported)."""
-    adapters, *_ = build_runtime(cfg)
-    needle = download_id.strip().lower()
-    matches = []
-    for ad in adapters:
-        for rel in ad.list_queue():
-            if rel.download_id.lower() == needle or rel.download_id.lower().startswith(needle):
-                matches.append((ad, rel))
-    if not matches:
-        print(f"No queue item matching download_id '{download_id}'.", file=sys.stderr)
-        return 1
-    if len(matches) > 1:
-        print(f"Ambiguous prefix '{download_id}' matched {len(matches)} items — pass more characters.", file=sys.stderr)
-        return 2
-    ad, rel = matches[0]
-    ad.remove_queue_release(
-        rel, remove_from_client=remove_from_client, blocklist=blocklist, skip_redownload=True
-    )
-    with build_ledger(cfg) as ledger:
-        ledger.record_triage(
-            rel.service,
-            rel.target_id,
-            rel.download_id,
-            rel.title,
-            "operator_dismiss",
-            False,
-            f"remove_from_client={remove_from_client} blocklist={blocklist}",
+    adapters, prowlarr, sab, qbit, jellyfin = build_runtime(cfg)
+    with ExitStack() as stack:
+        for client in (*adapters, prowlarr, sab, qbit, jellyfin):
+            if client is not None and hasattr(client, "close"):
+                stack.callback(client.close)
+        needle = download_id.strip().lower()
+        matches = []
+        for ad in adapters:
+            for rel in ad.list_queue():
+                if rel.download_id.lower() == needle or rel.download_id.lower().startswith(needle):
+                    matches.append((ad, rel))
+        if not matches:
+            print(f"No queue item matching download_id '{download_id}'.", file=sys.stderr)
+            return 1
+        if len(matches) > 1:
+            print(f"Ambiguous prefix '{download_id}' matched {len(matches)} items — pass more characters.", file=sys.stderr)
+            return 2
+        ad, rel = matches[0]
+        ad.remove_queue_release(
+            rel, remove_from_client=remove_from_client, blocklist=blocklist, skip_redownload=True
         )
+        with build_ledger(cfg) as ledger:
+            ledger.record_triage(
+                rel.service,
+                rel.target_id,
+                rel.download_id,
+                rel.title,
+                "operator_dismiss",
+                False,
+                f"remove_from_client={remove_from_client} blocklist={blocklist}",
+            )
     print(f"Dismissed [{rel.service}] {rel.title} (blocklist={blocklist}, remove_from_client={remove_from_client}).")
     return 0
 
@@ -178,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     cfg = Config.from_env()
+    _configure_logging(cfg.log_level)
 
     if args.cmd == "health":
         return cmd_health(cfg)

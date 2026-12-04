@@ -83,6 +83,210 @@ def is_qbit_stalled(torrent: TorrentHealth) -> bool:
     )
 
 
+def _retry_or_escalate(
+    release: QueueRelease,
+    cfg: Config,
+    *,
+    prior_target_retries: int,
+    kind: TriageKind,
+    action_reason: str,
+    cap_label: str,
+    remove_from_client: bool = True,
+    blocklist: bool = True,
+    trigger_research: bool = True,
+) -> TriageDecision:
+    """Return automated remediation unless the target has exhausted its 24h retry cap."""
+    if prior_target_retries >= cfg.max_triage_retries_per_target:
+        return TriageDecision(
+            release=release,
+            kind=TriageKind.HUMAN_REVIEW,
+            reason=f"{cap_label} hit retry cap ({prior_target_retries}/{cfg.max_triage_retries_per_target})",
+        )
+    return TriageDecision(
+        release=release,
+        kind=kind,
+        reason=action_reason,
+        remove_from_client=remove_from_client,
+        blocklist=blocklist,
+        trigger_research=trigger_research,
+    )
+
+
+def _rule_malware_trap(
+    release: QueueRelease,
+    cfg: Config,
+    torrent_health: TorrentHealth | None,
+) -> TriageDecision | None:
+    if not (cfg.block_malware_torrents and torrent_health is not None and torrent_health.file_names):
+        return None
+    bad_files = detect_malware_files(torrent_health.file_names)
+    if not bad_files:
+        return None
+    return TriageDecision(
+        release=release,
+        kind=TriageKind.MALWARE_TRAP,
+        reason=f"malware/fake-media file detected in torrent: {', '.join(bad_files[:3])}",
+        remove_from_client=True,
+        blocklist=True,
+        trigger_research=True,
+    )
+
+
+def _rule_qbit_stalled(
+    release: QueueRelease,
+    cfg: Config,
+    torrent_health: TorrentHealth | None,
+    *,
+    stalled_strikes: int,
+    prior_target_retries: int,
+) -> TriageDecision | None:
+    if torrent_health is None or not is_qbit_stalled(torrent_health):
+        return None
+    if stalled_strikes >= cfg.stalled_torrent_strikes:
+        return _retry_or_escalate(
+            release,
+            cfg,
+            prior_target_retries=prior_target_retries,
+            kind=TriageKind.STALLED_OR_FAILED,
+            action_reason=(
+                f"qBittorrent {torrent_health.state} (0 seeds, 0 B/s) reached "
+                f"{stalled_strikes}/{cfg.stalled_torrent_strikes} strikes"
+            ),
+            cap_label="stalled torrent",
+        )
+    return TriageDecision(
+        release=release,
+        kind=TriageKind.ACTIVE_OK,
+        reason=f"qBittorrent {torrent_health.state} strike {stalled_strikes}/{cfg.stalled_torrent_strikes}",
+    )
+
+
+def _rule_healthy_active(release: QueueRelease) -> TriageDecision | None:
+    if release.tracked_status == "ok" and release.tracked_state in ("downloading", "importing", ""):
+        return TriageDecision(release=release, kind=TriageKind.ACTIVE_OK, reason="healthy active download")
+    return None
+
+
+def _rule_failed_download(
+    release: QueueRelease,
+    cfg: Config,
+    *,
+    prior_target_retries: int,
+) -> TriageDecision | None:
+    if not (
+        release.status == "failed"
+        or release.tracked_state in ("failed", "failedPending")
+        or _msg_matches(release.messages, FAILED_MARKERS)
+    ):
+        return None
+    return _retry_or_escalate(
+        release,
+        cfg,
+        prior_target_retries=prior_target_retries,
+        kind=TriageKind.STALLED_OR_FAILED,
+        action_reason=f"failed download ({release.tracked_state or release.status})",
+        cap_label="failed download",
+    )
+
+
+def _rule_completed_import_issue(
+    release: QueueRelease,
+    cfg: Config,
+    *,
+    age_hours: float,
+    path_exists_fn: Callable[[str], bool],
+    manual_import_fn: Callable[[QueueRelease], list[ManualImportCandidate]] | None,
+    prior_target_retries: int,
+) -> TriageDecision | None:
+    is_import_stuck = release.tracked_state in ("importPending", "importBlocked") or (
+        release.status == "completed" and release.tracked_status in ("warning", "error")
+    )
+    if not is_import_stuck:
+        return None
+
+    has_output_path = bool(release.output_path)
+    on_disk = path_exists_fn(release.output_path) if (has_output_path and cfg.check_paths_on_disk) else True
+
+    if has_output_path and cfg.check_paths_on_disk and not on_disk:
+        if age_hours < cfg.empty_import_grace_hours:
+            return TriageDecision(
+                release=release,
+                kind=TriageKind.ACTIVE_OK,
+                reason=f"output path missing but within grace window ({age_hours:.1f}h < {cfg.empty_import_grace_hours}h)",
+            )
+        bad_release = _msg_matches(release.messages, EMPTY_IMPORT_MARKERS)
+        return TriageDecision(
+            release=release,
+            kind=TriageKind.GHOST_MISSING_PATH,
+            reason=f"ghost queue entry: outputPath does not exist on disk ({release.output_path})",
+            remove_from_client=True,
+            blocklist=bad_release,
+            trigger_research=True,
+        )
+
+    if _msg_matches(release.messages, EMPTY_IMPORT_MARKERS):
+        if age_hours < cfg.empty_import_grace_hours:
+            return TriageDecision(
+                release=release,
+                kind=TriageKind.ACTIVE_OK,
+                reason=f"empty import within grace window ({age_hours:.1f}h)",
+            )
+        return _retry_or_escalate(
+            release,
+            cfg,
+            prior_target_retries=prior_target_retries,
+            kind=TriageKind.EMPTY_IMPORT,
+            action_reason="completed download has no eligible video files for import",
+            cap_label="empty import",
+        )
+
+    if release.tracked_state == "importBlocked" or _msg_matches(release.messages, ID_MISMATCH_MARKERS):
+        if cfg.auto_manual_import and manual_import_fn is not None and on_disk:
+            candidates = manual_import_fn(release)
+            if candidates:
+                return TriageDecision(
+                    release=release,
+                    kind=TriageKind.AUTO_MANUAL_IMPORT,
+                    reason=f"verified {len(candidates)} unambiguous zero-rejection file(s) inside outputPath",
+                    manual_import_files=tuple(candidates),
+                )
+        return TriageDecision(
+            release=release,
+            kind=TriageKind.HUMAN_REVIEW,
+            reason=f"importBlocked requires human review ({'; '.join(release.messages[:1]) or release.tracked_state})",
+        )
+
+    return TriageDecision(
+        release=release,
+        kind=TriageKind.HUMAN_REVIEW,
+        reason=f"completed warning ({'; '.join(release.messages[:1]) or release.tracked_state})",
+    )
+
+
+def _rule_fallback_stalled(
+    release: QueueRelease,
+    cfg: Config,
+    *,
+    age_hours: float,
+    prior_target_retries: int,
+) -> TriageDecision | None:
+    if not (
+        release.status in ("warning", "queued", "downloading")
+        and release.tracked_status in ("warning", "error")
+        and release.size_left_bytes > 0
+        and age_hours >= cfg.stalled_download_grace_hours
+    ):
+        return None
+    return _retry_or_escalate(
+        release,
+        cfg,
+        prior_target_retries=prior_target_retries,
+        kind=TriageKind.STALLED_OR_FAILED,
+        action_reason=f"stalled download ({age_hours:.1f}h old, {release.size_left_bytes} B left)",
+        cap_label="stalled download",
+    )
+
+
 def classify_release(
     release: QueueRelease,
     cfg: Config,
@@ -98,155 +302,24 @@ def classify_release(
     now = time.time() if now is None else now
     age_hours = (now - release.added_epoch) / 3600.0 if release.added_epoch > 0 else 999.0
 
-    # 0. Immediate 1-strike malware trap detection on torrent file lists
-    if cfg.block_malware_torrents and torrent_health is not None and torrent_health.file_names:
-        bad_files = detect_malware_files(torrent_health.file_names)
-        if bad_files:
-            return TriageDecision(
-                release=release,
-                kind=TriageKind.MALWARE_TRAP,
-                reason=f"malware/fake-media file detected in torrent: {', '.join(bad_files[:3])}",
-                remove_from_client=True,
-                blocklist=True,
-                trigger_research=True,
-            )
-
-    # 1. Strike-based stalled torrent detection (catches dead swarms even while *arr says 'ok')
-    if torrent_health is not None and is_qbit_stalled(torrent_health):
-        if stalled_strikes >= cfg.stalled_torrent_strikes:
-            if prior_target_retries >= cfg.max_triage_retries_per_target:
-                return TriageDecision(
-                    release=release,
-                    kind=TriageKind.HUMAN_REVIEW,
-                    reason=f"stalled torrent hit retry cap ({prior_target_retries}/{cfg.max_triage_retries_per_target})",
-                )
-            return TriageDecision(
-                release=release,
-                kind=TriageKind.STALLED_OR_FAILED,
-                reason=f"qBittorrent {torrent_health.state} (0 seeds, 0 B/s) reached {stalled_strikes}/{cfg.stalled_torrent_strikes} strikes",
-                remove_from_client=True,
-                blocklist=True,
-                trigger_research=True,
-            )
-        return TriageDecision(
-            release=release,
-            kind=TriageKind.ACTIVE_OK,
-            reason=f"qBittorrent {torrent_health.state} strike {stalled_strikes}/{cfg.stalled_torrent_strikes}",
-        )
-
-    # 2. Actively healthy downloads — never touch
-    if release.tracked_status == "ok" and release.tracked_state in ("downloading", "importing", ""):
-        return TriageDecision(release=release, kind=TriageKind.ACTIVE_OK, reason="healthy active download")
-
-    # 3. Failed downloads (SABnzbd failed / missing articles / encrypted)
-    if (
-        release.status == "failed"
-        or release.tracked_state in ("failed", "failedPending")
-        or _msg_matches(release.messages, FAILED_MARKERS)
+    for decision in (
+        _rule_malware_trap(release, cfg, torrent_health),
+        _rule_qbit_stalled(
+            release, cfg, torrent_health, stalled_strikes=stalled_strikes, prior_target_retries=prior_target_retries
+        ),
+        _rule_healthy_active(release),
+        _rule_failed_download(release, cfg, prior_target_retries=prior_target_retries),
+        _rule_completed_import_issue(
+            release,
+            cfg,
+            age_hours=age_hours,
+            path_exists_fn=path_exists_fn,
+            manual_import_fn=manual_import_fn,
+            prior_target_retries=prior_target_retries,
+        ),
+        _rule_fallback_stalled(release, cfg, age_hours=age_hours, prior_target_retries=prior_target_retries),
     ):
-        if prior_target_retries >= cfg.max_triage_retries_per_target:
-            return TriageDecision(
-                release=release,
-                kind=TriageKind.HUMAN_REVIEW,
-                reason=f"failed download hit retry cap ({prior_target_retries}/{cfg.max_triage_retries_per_target})",
-            )
-        return TriageDecision(
-            release=release,
-            kind=TriageKind.STALLED_OR_FAILED,
-            reason=f"failed download ({release.tracked_state or release.status})",
-            remove_from_client=True,
-            blocklist=True,
-            trigger_research=True,
-        )
-
-    # 4. Completed downloads stuck in importPending / importBlocked
-    if release.tracked_state in ("importPending", "importBlocked") or (
-        release.status == "completed" and release.tracked_status in ("warning", "error")
-    ):
-        has_output_path = bool(release.output_path)
-        on_disk = path_exists_fn(release.output_path) if (has_output_path and cfg.check_paths_on_disk) else True
-
-        if has_output_path and cfg.check_paths_on_disk and not on_disk:
-            if age_hours < cfg.empty_import_grace_hours:
-                return TriageDecision(
-                    release=release,
-                    kind=TriageKind.ACTIVE_OK,
-                    reason=f"output path missing but within grace window ({age_hours:.1f}h < {cfg.empty_import_grace_hours}h)",
-                )
-            bad_release = _msg_matches(release.messages, EMPTY_IMPORT_MARKERS)
-            return TriageDecision(
-                release=release,
-                kind=TriageKind.GHOST_MISSING_PATH,
-                reason=f"ghost queue entry: outputPath does not exist on disk ({release.output_path})",
-                remove_from_client=True,
-                blocklist=bad_release,
-                trigger_research=True,
-            )
-
-        if _msg_matches(release.messages, EMPTY_IMPORT_MARKERS):
-            if age_hours < cfg.empty_import_grace_hours:
-                return TriageDecision(
-                    release=release,
-                    kind=TriageKind.ACTIVE_OK,
-                    reason=f"empty import within grace window ({age_hours:.1f}h)",
-                )
-            if prior_target_retries >= cfg.max_triage_retries_per_target:
-                return TriageDecision(
-                    release=release,
-                    kind=TriageKind.HUMAN_REVIEW,
-                    reason=f"empty import hit retry cap ({prior_target_retries}/{cfg.max_triage_retries_per_target})",
-                )
-            return TriageDecision(
-                release=release,
-                kind=TriageKind.EMPTY_IMPORT,
-                reason="completed download has no eligible video files for import",
-                remove_from_client=True,
-                blocklist=True,
-                trigger_research=True,
-            )
-
-        if release.tracked_state == "importBlocked" or _msg_matches(release.messages, ID_MISMATCH_MARKERS):
-            if cfg.auto_manual_import and manual_import_fn is not None and on_disk:
-                candidates = manual_import_fn(release)
-                if candidates:
-                    return TriageDecision(
-                        release=release,
-                        kind=TriageKind.AUTO_MANUAL_IMPORT,
-                        reason=f"verified {len(candidates)} unambiguous zero-rejection file(s) inside outputPath",
-                        manual_import_files=tuple(candidates),
-                    )
-            return TriageDecision(
-                release=release,
-                kind=TriageKind.HUMAN_REVIEW,
-                reason=f"importBlocked requires human review ({'; '.join(release.messages[:1]) or release.tracked_state})",
-            )
-
-        return TriageDecision(
-            release=release,
-            kind=TriageKind.HUMAN_REVIEW,
-            reason=f"completed warning ({'; '.join(release.messages[:1]) or release.tracked_state})",
-        )
-
-    # 5. Fallback stalled downloads (when qBittorrent oracle is unavailable)
-    if (
-        release.status in ("warning", "queued", "downloading")
-        and release.tracked_status in ("warning", "error")
-        and release.size_left_bytes > 0
-        and age_hours >= cfg.stalled_download_grace_hours
-    ):
-        if prior_target_retries >= cfg.max_triage_retries_per_target:
-            return TriageDecision(
-                release=release,
-                kind=TriageKind.HUMAN_REVIEW,
-                reason=f"stalled download hit retry cap ({prior_target_retries}/{cfg.max_triage_retries_per_target})",
-            )
-        return TriageDecision(
-            release=release,
-            kind=TriageKind.STALLED_OR_FAILED,
-            reason=f"stalled download ({age_hours:.1f}h old, {release.size_left_bytes} B left)",
-            remove_from_client=True,
-            blocklist=True,
-            trigger_research=True,
-        )
+        if decision is not None:
+            return decision
 
     return TriageDecision(release=release, kind=TriageKind.ACTIVE_OK, reason="no triage needed")

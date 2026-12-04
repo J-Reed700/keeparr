@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import logging
 from typing import Any
 
 from keeparr.config import Config
@@ -10,13 +11,15 @@ from keeparr.models import ManualImportCandidate, QueueRelease, UnitKind, WorkUn
 
 from .base import (
     ArrClientError,
+    BaseArrAdapter,
     HttpClient,
-    bulk_remove_queue_release,
     fetch_grouped_queue,
     fetch_tag_map,
+    inspect_arr_manual_import,
     parse_iso_epoch,
-    path_inside,
 )
+
+log = logging.getLogger("keeparr.adapters.sonarr")
 
 ACTIVE_COMMAND_NAMES = frozenset(
     {"SeasonSearch", "EpisodeSearch", "SeriesSearch", "MissingEpisodeSearch", "ManualImport"}
@@ -48,10 +51,11 @@ def is_daily_or_talk_show(series: dict[str, Any], cfg: Config, tag_names: set[st
     return False
 
 
-class SonarrAdapter:
+class SonarrAdapter(BaseArrAdapter):
     """Adapter for Sonarr v3/v4 API."""
 
     name = "sonarr"
+    active_command_names = ACTIVE_COMMAND_NAMES
 
     def __init__(self, cfg: Config, http: HttpClient | None = None) -> None:
         self.cfg = cfg
@@ -136,7 +140,8 @@ class SonarrAdapter:
     ) -> list[WorkUnit]:
         try:
             eps = self.http.get_json("/api/v3/episode", params={"seriesId": sid})
-        except ArrClientError:
+        except ArrClientError as exc:
+            log.warning("sonarr episode lookup failed for series %d (%s): %s", sid, title, exc)
             eps = []
         by_season: dict[int, list[int]] = defaultdict(list)
         for ep in eps:
@@ -204,7 +209,8 @@ class SonarrAdapter:
                     "sortDirection": "descending",
                 },
             )
-        except ArrClientError:
+        except ArrClientError as exc:
+            log.warning("sonarr cutoff upgrade lookup failed: %s", exc)
             return []
 
         tag_map = fetch_tag_map(self.http)
@@ -254,65 +260,14 @@ class SonarrAdapter:
             include_unknown_param="includeUnknownSeriesItems",
         )
 
-    def list_active_commands(self) -> int:
-        cmds = self.http.get_json("/api/v3/command")
-        return sum(
-            1
-            for c in cmds
-            if c.get("name") in ACTIVE_COMMAND_NAMES and c.get("status") in ("queued", "started")
-        )
-
     def inspect_manual_import(self, release: QueueRelease) -> list[ManualImportCandidate]:
-        """Inspect Sonarr's manualimport endpoint with strict safety invariants.
-
-        CRITICAL INVARIANT: Sonarr falls back to listing existing library files when
-        `folder` does not exist or does not match. We therefore:
-        1. Require non-empty `release.output_path` and `release.target_id > 0`.
-        2. Require EVERY returned file's `path` to stay strictly inside `release.output_path`.
-        3. Require EVERY file to match `release.target_id`, have >=1 episode, and ZERO rejections.
-        If ANY file in the folder fails validation, return [] (fall back to human review).
-        """
-        if not release.output_path or release.target_id <= 0:
-            return []
-        params = {
-            "folder": release.output_path,
-            "downloadId": release.download_id,
-            "seriesId": release.target_id,
-            "filterExistingFiles": "true",
-        }
-        try:
-            items = self.http.get_json("/api/v3/manualimport", params=params)
-        except ArrClientError:
-            return []
-
-        if not isinstance(items, list) or not items:
-            return []
-
-        in_folder = [it for it in items if path_inside(str(it.get("path") or ""), release.output_path)]
-        if not in_folder:
-            return []
-
-        candidates: list[ManualImportCandidate] = []
-        for it in in_folder:
-            series = it.get("series") or {}
-            episodes = it.get("episodes") or []
-            if it.get("rejections") or int(series.get("id") or 0) != release.target_id or not episodes:
-                return []
-            candidates.append(
-                ManualImportCandidate(
-                    path=str(it["path"]),
-                    target_id=release.target_id,
-                    season_number=int(it["seasonNumber"]) if it.get("seasonNumber") is not None else None,
-                    episode_ids=tuple(int(e["id"]) for e in episodes if "id" in e),
-                    quality=dict(it.get("quality") or {}),
-                    languages=list(it.get("languages") or []),
-                    release_group=it.get("releaseGroup"),
-                    download_id=release.download_id,
-                    indexer_flags=int(it.get("indexerFlags") or 0),
-                    release_type=it.get("releaseType"),
-                )
-            )
-        return candidates
+        return inspect_arr_manual_import(
+            self.http,
+            release,
+            id_param="seriesId",
+            entity_key="series",
+            require_episodes=True,
+        )
 
     def trigger_search(self, unit: WorkUnit) -> dict[str, Any]:
         if unit.kind == UnitKind.EPISODE and unit.episode_ids:
@@ -349,22 +304,3 @@ class SonarrAdapter:
             "/api/v3/command",
             {"name": "ManualImport", "files": payload_files, "importMode": "auto"},
         )
-
-    def remove_queue_release(
-        self,
-        release: QueueRelease,
-        *,
-        remove_from_client: bool,
-        blocklist: bool,
-        skip_redownload: bool = True,
-    ) -> None:
-        bulk_remove_queue_release(
-            self.http,
-            release,
-            remove_from_client=remove_from_client,
-            blocklist=blocklist,
-            skip_redownload=skip_redownload,
-        )
-
-    def health(self) -> list[dict[str, Any]]:
-        return self.http.get_json("/api/v3/health")
