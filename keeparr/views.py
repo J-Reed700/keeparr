@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
-import html
 from datetime import datetime
+import html
 from typing import Any
 
 from keeparr import __version__
 from keeparr.config import Config
+from keeparr.models import TriageKind
 
 
 def _prom_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def human_review_items(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return all serialized triage actions requiring operator human review."""
+    return [
+        t for t in (report.get("triage_actions") or [])
+        if t.get("kind") == TriageKind.HUMAN_REVIEW.value
+    ]
 
 
 def render_dashboard(
@@ -52,7 +61,7 @@ def render_dashboard(
         )
         or '<tr><td colspan="5" class="muted">No services synced yet.</td></tr>'
     )
-    review_items = [t for t in (report.get("triage_actions") or []) if t.get("kind") == "human_review"]
+    review_items = human_review_items(report)
     review_html = (
         "".join(
             f'<tr><td>{html.escape(str(t.get("service")))}</td>'
@@ -106,7 +115,7 @@ th,td{{padding:9px 12px;border-bottom:1px solid #334155;text-align:left}} th{{ba
 <table><thead><tr><th>Service</th><th>Missing</th><th>Cutoff Upgrades</th><th>Daily Units</th><th>Queue</th></tr></thead><tbody>{cat_html}</tbody></table>
 <h2>Last Planned Searches (★ = Watch Boost)</h2>
 <table><thead><tr><th>Tier</th><th>Title</th><th>Score</th><th>Key</th></tr></thead><tbody>{plan_html}</tbody></table>
-<h2>Human Review Queue (<code>docker exec keeparr keeparr dismiss &lt;id&gt;</code>)</h2>
+<h2>Human Review Queue (<code>keeparr dismiss &lt;id&gt;</code>)</h2>
 <table><thead><tr><th>Service</th><th>Download ID</th><th>Title</th><th>Reason</th></tr></thead><tbody>{review_html}</tbody></table>
 </div></body></html>"""
 

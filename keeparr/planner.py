@@ -1,13 +1,13 @@
 """Pure priority, fairness, watch-weighted, & backoff search planner.
 
 - Tiers: T1 FINISH_LINE -> T2 BACKFILL -> T3 DAILY_TRICKLE -> T4 CUTOFF_UPGRADE.
-- Watch-weighted boost: shows/movies actively in Jellyfin Next Up / Resume get +40 score.
-- Multi-service fairness: reserves `min_radarr_searches_per_cycle` for Radarr missing movies
-  whenever Radarr has eligible movies so movies backfill alongside TV shows.
+- Watch-weighted boost: shows/movies actively in Jellyfin Next Up / Resume get +watched_boost_points.
+- Multi-service fairness: enforces per-service (floor, cap) reservations from Config.service_search_quotas.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 import time
 
 from keeparr.config import Config
@@ -39,7 +39,7 @@ def score_unit(
     now: float,
     *,
     watched: bool = False,
-    watched_boost_points: float = 40.0,
+    watched_boost_points: float = Config.watched_boost_points,
 ) -> float:
     score = 0.0
     if tier == PriorityTier.FINISH_LINE:
@@ -67,31 +67,17 @@ def score_unit(
     return score
 
 
-def build_search_plan(
+def _collect_eligible_candidates(
     units: list[WorkUnit],
     states: dict[str, UnitState],
     cfg: Config,
     *,
-    active_target_keys: set[tuple[str, int]] | None = None,
-    watched_titles: set[str] | None = None,
-    searches_24h: int = 0,
-    daily_searches_24h: int = 0,
-    upgrade_searches_24h: int = 0,
-    now: float | None = None,
+    active_targets: set[tuple[str, int]],
+    watched_set: set[str],
+    remaining_daily: int,
+    remaining_upgrades: int,
+    now: float,
 ) -> list[PlannedSearch]:
-    """Select up to `cfg.max_searches_per_cycle` eligible WorkUnits respecting all budgets & fairness."""
-    now = time.time() if now is None else now
-    active_targets = active_target_keys or set()
-    watched_set = watched_titles or set()
-
-    remaining_day = max(0, cfg.max_searches_per_day - searches_24h)
-    budget_cycle = min(cfg.max_searches_per_cycle, remaining_day)
-    if budget_cycle <= 0:
-        return []
-
-    remaining_daily = max(0, cfg.max_daily_show_searches_per_day - daily_searches_24h)
-    remaining_upgrades = max(0, cfg.max_upgrade_searches_per_day - upgrade_searches_24h)
-
     candidates: list[PlannedSearch] = []
     for unit in units:
         if (unit.service, unit.target_id) in active_targets:
@@ -119,39 +105,70 @@ def build_search_plan(
             PlannedSearch(unit=unit, tier=tier, score=sc, attempts=attempts, reason=reason, watched_boost=watched)
         )
 
-    # Deterministic order: tier ASC, score DESC, key ASC
     candidates.sort(key=lambda p: (int(p.tier), -p.score, p.unit.key))
+    return candidates
 
-    selected: list[PlannedSearch] = []
-    seen_targets: set[tuple[str, int]] = set()
+
+def _reserve_service_floors(
+    candidates: list[PlannedSearch],
+    quotas: dict[str, tuple[int, int]],
+    *,
+    budget_cycle: int,
+    remaining_daily: int,
+    seen_targets: set[tuple[str, int]],
+    service_counts: Counter[str],
+) -> tuple[list[PlannedSearch], int]:
+    """Reserve configured per-service minimum slots for non-upgrade candidates."""
+    reserved: list[PlannedSearch] = []
     daily_picked = 0
-    upgrade_picked = 0
-    radarr_picked = 0
+    if budget_cycle < 2:
+        return reserved, daily_picked
 
-    # Multi-service fairness: reserve up to `min_radarr_searches_per_cycle` for eligible non-upgrade Radarr movies
-    # when budget_cycle >= 2 so movies steadily backfill alongside Sonarr T1/T2 seasons.
-    radarr_floor = (
-        min(cfg.min_radarr_searches_per_cycle, cfg.max_radarr_searches_per_cycle, budget_cycle - 1)
-        if budget_cycle >= 2
-        else 0
-    )
-    if radarr_floor > 0:
-        radarr_missing = [c for c in candidates if c.unit.service == "radarr" and not c.unit.is_upgrade]
-        for cand in radarr_missing:
-            if radarr_picked >= radarr_floor:
+    for service, (floor, cap) in quotas.items():
+        headroom = max(0, budget_cycle - 1 - len(reserved))
+        effective_floor = min(floor, cap, headroom)
+        if effective_floor <= 0:
+            continue
+        for cand in candidates:
+            if service_counts[service] >= effective_floor:
                 break
+            if cand.unit.service != service or cand.unit.is_upgrade:
+                continue
             tkey = (cand.unit.service, cand.unit.target_id)
             if tkey in seen_targets:
                 continue
+            if cand.tier == PriorityTier.DAILY_TRICKLE:
+                if daily_picked >= remaining_daily:
+                    continue
+                daily_picked += 1
             seen_targets.add(tkey)
-            selected.append(cand)
-            radarr_picked += 1
+            reserved.append(cand)
+            service_counts[service] += 1
+    return reserved, daily_picked
 
+
+def _fill_remaining_budget(
+    candidates: list[PlannedSearch],
+    selected: list[PlannedSearch],
+    quotas: dict[str, tuple[int, int]],
+    *,
+    budget_cycle: int,
+    remaining_daily: int,
+    remaining_upgrades: int,
+    daily_picked: int,
+    seen_targets: set[tuple[str, int]],
+    service_counts: Counter[str],
+) -> list[PlannedSearch]:
+    """Fill remaining cycle slots in priority order while honoring tier and service caps."""
+    upgrade_picked = 0
     for cand in candidates:
         if len(selected) >= budget_cycle:
             break
         tkey = (cand.unit.service, cand.unit.target_id)
         if tkey in seen_targets:
+            continue
+        quota = quotas.get(cand.unit.service)
+        if quota is not None and service_counts[cand.unit.service] >= quota[1]:
             continue
         if cand.tier == PriorityTier.DAILY_TRICKLE:
             if daily_picked >= remaining_daily:
@@ -161,14 +178,69 @@ def build_search_plan(
             if upgrade_picked >= remaining_upgrades:
                 continue
             upgrade_picked += 1
-        if cand.unit.service == "radarr":
-            if radarr_picked >= cfg.max_radarr_searches_per_cycle:
-                continue
-            radarr_picked += 1
 
         seen_targets.add(tkey)
+        service_counts[cand.unit.service] += 1
         selected.append(cand)
+    return selected
 
-    # Sort final selected set for tidy display (tier ASC, score DESC)
+
+def build_search_plan(
+    units: list[WorkUnit],
+    states: dict[str, UnitState],
+    cfg: Config,
+    *,
+    active_target_keys: set[tuple[str, int]] | None = None,
+    watched_titles: set[str] | None = None,
+    searches_24h: int = 0,
+    daily_searches_24h: int = 0,
+    upgrade_searches_24h: int = 0,
+    service_quotas: dict[str, tuple[int, int]] | None = None,
+    now: float | None = None,
+) -> list[PlannedSearch]:
+    """Select up to `cfg.max_searches_per_cycle` eligible WorkUnits respecting all budgets & fairness."""
+    now = time.time() if now is None else now
+    remaining_day = max(0, cfg.max_searches_per_day - searches_24h)
+    budget_cycle = min(cfg.max_searches_per_cycle, remaining_day)
+    if budget_cycle <= 0:
+        return []
+
+    remaining_daily = max(0, cfg.max_daily_show_searches_per_day - daily_searches_24h)
+    remaining_upgrades = max(0, cfg.max_upgrade_searches_per_day - upgrade_searches_24h)
+    quotas = cfg.service_search_quotas if service_quotas is None else service_quotas
+
+    candidates = _collect_eligible_candidates(
+        units,
+        states,
+        cfg,
+        active_targets=active_target_keys or set(),
+        watched_set=watched_titles or set(),
+        remaining_daily=remaining_daily,
+        remaining_upgrades=remaining_upgrades,
+        now=now,
+    )
+
+    seen_targets: set[tuple[str, int]] = set()
+    service_counts: Counter[str] = Counter()
+    selected, daily_picked = _reserve_service_floors(
+        candidates,
+        quotas,
+        budget_cycle=budget_cycle,
+        remaining_daily=remaining_daily,
+        seen_targets=seen_targets,
+        service_counts=service_counts,
+    )
+    selected = _fill_remaining_budget(
+        candidates,
+        selected,
+        quotas,
+        budget_cycle=budget_cycle,
+        remaining_daily=remaining_daily,
+        remaining_upgrades=remaining_upgrades,
+        daily_picked=daily_picked,
+        seen_targets=seen_targets,
+        service_counts=service_counts,
+    )
+
     selected.sort(key=lambda p: (int(p.tier), -p.score, p.unit.key))
     return selected
