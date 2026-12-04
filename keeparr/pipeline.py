@@ -27,6 +27,7 @@ def _handle_indexer_recovery(
     report: CycleReport,
     *,
     apply: bool,
+    read_only: bool,
     now: float,
 ) -> set[str]:
     """Detect recovered Prowlarr indexers, reset affected backoffs, and alert on active outages."""
@@ -36,7 +37,7 @@ def _handle_indexer_recovery(
     recovered = prev_failing & healthy_now
     if recovered:
         report.recovered_indexers = sorted(recovered)
-        if apply:
+        if apply and not read_only:
             reset_n = ledger.reset_backoffs_for_recovered_indexers(recovered, now=now)
             report.backoffs_reset_on_recovery = reset_n
             if reset_n > 0:
@@ -49,10 +50,10 @@ def _handle_indexer_recovery(
                     f"reset {reset_n} unit(s) after indexer recovery",
                     now=now,
                 )
-    if g_idx.metrics:
+    if g_idx.metrics and not read_only:
         ledger.save_json("last_failing_indexers", sorted(failing_now))
 
-    if failing_now:
+    if failing_now and not read_only:
         send_alert(
             cfg,
             ledger,
@@ -91,6 +92,16 @@ def _collect_oracles(
     return watched_titles, qbit_torrents
 
 
+def _read_unit_state_readonly(ledger: Ledger, unit: WorkUnit) -> UnitState:
+    """Resolve current UnitState without mutating the ledger."""
+    existing = ledger.get_unit_state(unit.key)
+    if existing is None:
+        return UnitState(unit.key, 0, unit.missing_count, 0.0, 0.0)
+    if existing.attempts > 0 and unit.missing_count < existing.last_missing:
+        return UnitState(unit.key, 0, unit.missing_count, existing.last_searched_at, 0.0)
+    return existing
+
+
 def _sync_and_triage(
     cfg: Config,
     ledger: Ledger,
@@ -99,6 +110,7 @@ def _sync_and_triage(
     report: CycleReport,
     *,
     apply: bool,
+    read_only: bool,
     now: float,
     path_exists_fn: Callable[[str], bool],
 ) -> tuple[list[WorkUnit], dict[str, UnitState], set[tuple[str, int]]]:
@@ -114,18 +126,25 @@ def _sync_and_triage(
             upgrade_units = ad.list_cutoff_upgrade_units() if cfg.enable_cutoff_upgrades else []
             combined = missing_units + upgrade_units
             active_keys = {u.key for u in combined}
-            for u in combined:
-                unit_states[u.key] = ledger.sync_unit(
-                    unit_key=u.key,
-                    service=u.service,
-                    kind=u.kind.value,
-                    title=u.title,
-                    target_id=u.target_id,
-                    is_daily=u.is_daily,
-                    missing_count=u.missing_count,
-                    now=now,
-                )
-            resolved = ledger.prune_resolved_units(ad.name, active_keys)
+
+            if read_only:
+                for u in combined:
+                    unit_states[u.key] = _read_unit_state_readonly(ledger, u)
+                resolved = 0
+            else:
+                with ledger.batch():
+                    for u in combined:
+                        unit_states[u.key] = ledger.sync_unit(
+                            unit_key=u.key,
+                            service=u.service,
+                            kind=u.kind.value,
+                            title=u.title,
+                            target_id=u.target_id,
+                            is_daily=u.is_daily,
+                            missing_count=u.missing_count,
+                            now=now,
+                        )
+                    resolved = ledger.prune_resolved_units(ad.name, active_keys)
             all_units.extend(combined)
 
             queue = ad.list_queue()
@@ -145,8 +164,11 @@ def _sync_and_triage(
                 strikes = 0
                 if th is not None:
                     if is_qbit_stalled(th):
-                        strikes = ledger.record_stalled_strike(rel.download_id, now=now) if apply else 1
-                    else:
+                        if apply and not read_only:
+                            strikes = ledger.record_stalled_strike(rel.download_id, now=now)
+                        else:
+                            strikes = ledger.get_stalled_strikes(rel.download_id) + 1
+                    elif apply and not read_only:
                         ledger.clear_stalled_strike(rel.download_id)
 
                 prior = ledger.target_triage_count(ad.name, rel.target_id, now=now)
@@ -168,7 +190,8 @@ def _sync_and_triage(
             log.error(msg)
             report.errors.append(msg)
 
-    ledger.prune_stalled_strikes(active_download_ids)
+    if apply and not read_only:
+        ledger.prune_stalled_strikes(active_download_ids)
     return all_units, unit_states, active_target_keys
 
 
@@ -181,6 +204,7 @@ def _execute_triage(
     report: CycleReport,
     *,
     apply: bool,
+    read_only: bool,
     now: float,
 ) -> None:
     """Execute bounded queue remediation actions and notify on malware/human review."""
@@ -203,9 +227,10 @@ def _execute_triage(
             report.triage_executed.append(
                 {"action": f"would_{action_label}", "service": rel.service, "title": rel.title, "reason": decision.reason}
             )
-            ledger.record_triage(
-                rel.service, rel.target_id, rel.download_id, rel.title, action_label, True, decision.reason, now=now
-            )
+            if not read_only:
+                ledger.record_triage(
+                    rel.service, rel.target_id, rel.download_id, rel.title, action_label, True, decision.reason, now=now
+                )
             triage_taken += 1
             continue
 
@@ -220,6 +245,7 @@ def _execute_triage(
                     skip_redownload=True,
                 )
                 ledger.clear_stalled_strike(rel.download_id)
+            if decision.trigger_research:
                 for u in all_units:
                     if u.service == rel.service and u.target_id == rel.target_id:
                         ledger.reset_unit_backoff(u.key)
@@ -248,7 +274,7 @@ def _execute_triage(
             log.error(msg)
             report.errors.append(msg)
 
-    if human_review_items:
+    if human_review_items and not read_only:
         send_alert(
             cfg,
             ledger,
@@ -269,6 +295,7 @@ def _execute_searches(
     report: CycleReport,
     *,
     apply: bool,
+    read_only: bool,
     now: float,
 ) -> None:
     """Dispatch planned searches (or audit shadow-mode proposals) and record backoff."""
@@ -277,18 +304,19 @@ def _execute_searches(
         u = planned.unit
         ad = adapter_by_name[u.service]
         if not apply:
-            ledger.record_search(
-                u.key,
-                u.service,
-                u.is_daily,
-                cfg.backoff_hours,
-                cfg.backoff_jitter_frac,
-                True,
-                planned.reason,
-                is_upgrade=u.is_upgrade,
-                failing_indexers=failing_tuple,
-                now=now,
-            )
+            if not read_only:
+                ledger.record_search(
+                    u.key,
+                    u.service,
+                    u.is_daily,
+                    cfg.backoff_hours,
+                    cfg.backoff_jitter_frac,
+                    True,
+                    planned.reason,
+                    is_upgrade=u.is_upgrade,
+                    failing_indexers=failing_tuple,
+                    now=now,
+                )
             report.searches_executed.append(
                 {"action": "would_search", "key": u.key, "title": u.title, "tier": planned.tier.name}
             )
@@ -335,13 +363,14 @@ def run_pass(
     qbit: QbitClient | None = None,
     jellyfin: JellyfinClient | None = None,
     apply_override: bool | None = None,
+    read_only: bool = False,
     now: float | None = None,
     path_exists_fn: Callable[[str], bool] = os.path.exists,
     storage_guard_fn: Callable[[Config], GuardCheck] | None = None,
 ) -> CycleReport:
     """Execute one complete, idempotent keeparr pass."""
     now = time.time() if now is None else now
-    apply = cfg.apply if apply_override is None else apply_override
+    apply = False if read_only else (cfg.apply if apply_override is None else apply_override)
     report = CycleReport(started_at=now, apply=apply)
 
     # 1. Pre-flight Guards (read-only) + Indexer Recovery + Oracles
@@ -350,7 +379,9 @@ def run_pass(
     g_idx = check_indexers(cfg, prowlarr=prowlarr)
     report.guards = [g_storage, g_bp, g_idx]
 
-    failing_now = _handle_indexer_recovery(cfg, ledger, g_idx, report, apply=apply, now=now)
+    failing_now = _handle_indexer_recovery(
+        cfg, ledger, g_idx, report, apply=apply, read_only=read_only, now=now
+    )
     watched_titles, qbit_torrents = _collect_oracles(cfg, report, jellyfin=jellyfin, qbit=qbit)
 
     # 2 & 3. Sync Catalogs + Triage Queues
@@ -361,13 +392,24 @@ def run_pass(
         qbit_torrents,
         report,
         apply=apply,
+        read_only=read_only,
         now=now,
         path_exists_fn=path_exists_fn,
     )
 
     # 4. Execute Safe Queue Remediation
     adapter_by_name = {a.name: a for a in adapters}
-    _execute_triage(cfg, ledger, adapter_by_name, all_units, unit_states, report, apply=apply, now=now)
+    _execute_triage(
+        cfg,
+        ledger,
+        adapter_by_name,
+        all_units,
+        unit_states,
+        report,
+        apply=apply,
+        read_only=read_only,
+        now=now,
+    )
 
     # 5. Build Priority Search Plan
     searches_24h, daily_24h, upgrade_24h = ledger.searches_in_window(86400.0, now=now)
@@ -386,21 +428,34 @@ def run_pass(
     if not report.guards_ok:
         failed = [f"{g.name}: {g.detail}" for g in report.guards if not g.ok]
         report.skipped_reason = "; ".join(failed)
-        ledger.record_audit("guard", "keeparr", "preflight", "skip_searches", not apply, report.skipped_reason, now=now)
-        if not g_storage.ok:
-            send_alert(
-                cfg,
-                ledger,
-                alert_key="guard_storage_failed",
-                title="keeparr: Storage guard paused searches",
-                body=g_storage.detail,
-                priority="high",
-                now=now,
-            )
+        if not read_only:
+            ledger.record_audit("guard", "keeparr", "preflight", "skip_searches", not apply, report.skipped_reason, now=now)
+            if not g_storage.ok:
+                send_alert(
+                    cfg,
+                    ledger,
+                    alert_key="guard_storage_failed",
+                    title="keeparr: Storage guard paused searches",
+                    body=g_storage.detail,
+                    priority="high",
+                    now=now,
+                )
     else:
         # 6. Execute Planned Searches
-        _execute_searches(cfg, ledger, adapter_by_name, report.planned_searches, failing_now, report, apply=apply, now=now)
+        _execute_searches(
+            cfg,
+            ledger,
+            adapter_by_name,
+            report.planned_searches,
+            failing_now,
+            report,
+            apply=apply,
+            read_only=read_only,
+            now=now,
+        )
 
     report.finished_at = time.time()
-    ledger.save_json("last_report", report.to_dict())
+    if not read_only:
+        ledger.prune_old_records(now=now)
+        ledger.save_json("last_report", report.to_dict())
     return report

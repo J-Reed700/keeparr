@@ -2,25 +2,36 @@
 
 from __future__ import annotations
 
-import os
-import re
 from collections import defaultdict
 from datetime import datetime, timezone
+import logging
+import os
+import re
 from typing import Any, Protocol
 
 import requests
 
 from keeparr.models import ManualImportCandidate, QueueRelease, WorkUnit
 
-_SECRET_QUERY_RE = re.compile(r"(apikey|api_key|token)=[^&\s'\"]+", re.IGNORECASE)
+log = logging.getLogger("keeparr.adapters")
+
+_SECRET_QUERY_RE = re.compile(r"(apikey|api_key|token|password|passwd|pass)=[^&\s'\"]+", re.IGNORECASE)
 
 
 class ArrClientError(RuntimeError):
     """Raised on upstream HTTP or transport failure."""
 
 
-def _scrub_secrets(text: str) -> str:
-    return _SECRET_QUERY_RE.sub(r"\1=REDACTED", text)
+def scrub_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Redact query-string credentials and explicit secret literals from error strings."""
+    cleaned = _SECRET_QUERY_RE.sub(r"\1=REDACTED", text)
+    for secret in extra_secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "REDACTED")
+    return cleaned
+
+
+_scrub_secrets = scrub_secrets
 
 
 def parse_iso_epoch(raw: str | None) -> float:
@@ -45,7 +56,7 @@ def path_inside(candidate_path: str, folder: str) -> bool:
 
 
 class HttpClient:
-    """Thin requests.Session wrapper with base URL, timeout, and secret-scrubbed errors."""
+    """Thin requests.Session wrapper with base URL, timeout, cleanup, and secret-scrubbed errors."""
 
     def __init__(
         self,
@@ -59,6 +70,15 @@ class HttpClient:
         if headers:
             self.session.headers.update(headers)
 
+    def close(self) -> None:
+        self.session.close()
+
+    def __enter__(self) -> HttpClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
     def get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
         url = f"{self.base_url}{path}"
         try:
@@ -66,7 +86,7 @@ class HttpClient:
             resp.raise_for_status()
             return resp.json()
         except Exception as exc:
-            raise ArrClientError(f"GET {url}: {_scrub_secrets(str(exc))}") from exc
+            raise ArrClientError(f"GET {url}: {scrub_secrets(str(exc))}") from exc
 
     def post_json(self, path: str, payload: dict[str, Any]) -> Any:
         url = f"{self.base_url}{path}"
@@ -75,7 +95,7 @@ class HttpClient:
             resp.raise_for_status()
             return resp.json() if resp.content else {}
         except Exception as exc:
-            raise ArrClientError(f"POST {url}: {_scrub_secrets(str(exc))}") from exc
+            raise ArrClientError(f"POST {url}: {scrub_secrets(str(exc))}") from exc
 
     def delete(
         self,
@@ -89,7 +109,7 @@ class HttpClient:
             resp = self.session.delete(url, params=params, json=json_body, timeout=self.timeout)
             resp.raise_for_status()
         except Exception as exc:
-            raise ArrClientError(f"DELETE {url}: {_scrub_secrets(str(exc))}") from exc
+            raise ArrClientError(f"DELETE {url}: {scrub_secrets(str(exc))}") from exc
 
 
 def fetch_tag_map(http: HttpClient, path: str = "/api/v3/tag") -> dict[int, str]:
@@ -97,8 +117,19 @@ def fetch_tag_map(http: HttpClient, path: str = "/api/v3/tag") -> dict[int, str]
     try:
         tags = http.get_json(path)
         return {int(t["id"]): str(t.get("label") or "").lower() for t in tags if "id" in t}
-    except ArrClientError:
+    except ArrClientError as exc:
+        log.warning("failed to fetch tags from %s: %s", path, exc)
         return {}
+
+
+def count_active_commands(http: HttpClient, command_names: frozenset[str]) -> int:
+    """Count currently queued/started *arr commands matching `command_names`."""
+    cmds = http.get_json("/api/v3/command")
+    return sum(
+        1
+        for c in cmds
+        if c.get("name") in command_names and c.get("status") in ("queued", "started")
+    )
 
 
 def fetch_grouped_queue(
@@ -162,6 +193,74 @@ def fetch_grouped_queue(
     return releases
 
 
+def inspect_arr_manual_import(
+    http: HttpClient,
+    release: QueueRelease,
+    *,
+    id_param: str,
+    entity_key: str,
+    require_episodes: bool = False,
+) -> list[ManualImportCandidate]:
+    """Inspect an *arr /manualimport endpoint with strict safety invariants.
+
+    CRITICAL INVARIANT: *arr falls back to listing existing library files when `folder`
+    does not exist or does not match. We therefore:
+    1. Require non-empty `release.output_path` and `release.target_id > 0`.
+    2. Require EVERY returned file's `path` to stay strictly inside `release.output_path`.
+    3. Require EVERY file to match `release.target_id`, have zero rejections, and (when
+       `require_episodes=True`) map to at least one episode.
+    If ANY file in the folder fails validation, return [] (fall back to human review).
+    """
+    if not release.output_path or release.target_id <= 0:
+        return []
+    params = {
+        "folder": release.output_path,
+        "downloadId": release.download_id,
+        id_param: release.target_id,
+        "filterExistingFiles": "true",
+    }
+    try:
+        items = http.get_json("/api/v3/manualimport", params=params)
+    except ArrClientError as exc:
+        log.warning("manualimport inspection failed for %s (%s): %s", release.service, release.download_id, exc)
+        return []
+
+    if not isinstance(items, list) or not items:
+        return []
+
+    in_folder = [it for it in items if path_inside(str(it.get("path") or ""), release.output_path)]
+    if not in_folder:
+        return []
+
+    candidates: list[ManualImportCandidate] = []
+    for it in in_folder:
+        entity = it.get(entity_key) or {}
+        episodes = it.get("episodes") or []
+        if it.get("rejections") or int(entity.get("id") or 0) != release.target_id:
+            return []
+        if require_episodes and not episodes:
+            return []
+        season_num = (
+            int(it["seasonNumber"]) if (require_episodes and it.get("seasonNumber") is not None) else None
+        )
+        ep_ids = tuple(int(e["id"]) for e in episodes if "id" in e) if require_episodes else ()
+        candidates.append(
+            ManualImportCandidate(
+                path=str(it["path"]),
+                target_id=release.target_id,
+                season_number=season_num,
+                episode_ids=ep_ids,
+                quality=dict(it.get("quality") or {}),
+                languages=list(it.get("languages") or []),
+                release_group=it.get("releaseGroup"),
+                download_id=release.download_id,
+                indexer_flags=int(it.get("indexerFlags") or 0),
+                release_type=it.get("releaseType") if require_episodes else None,
+            )
+        )
+    return candidates
+
+
 def bulk_remove_queue_release(
     http: HttpClient,
     release: QueueRelease,
@@ -179,6 +278,44 @@ def bulk_remove_queue_release(
         "skipRedownload": str(skip_redownload).lower(),
     }
     http.delete("/api/v3/queue/bulk", params=params, json_body={"ids": list(release.queue_ids)})
+
+
+class BaseArrAdapter:
+    """Shared concrete plumbing for *arr v3+ adapters."""
+
+    name: str = ""
+    active_command_names: frozenset[str] = frozenset()
+    http: HttpClient
+
+    def close(self) -> None:
+        close_fn = getattr(self.http, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def __enter__(self) -> BaseArrAdapter:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def list_active_commands(self) -> int:
+        return count_active_commands(self.http, self.active_command_names)
+
+    def remove_queue_release(
+        self,
+        release: QueueRelease,
+        *,
+        remove_from_client: bool,
+        blocklist: bool,
+        skip_redownload: bool = True,
+    ) -> None:
+        bulk_remove_queue_release(
+            self.http,
+            release,
+            remove_from_client=remove_from_client,
+            blocklist=blocklist,
+            skip_redownload=skip_redownload,
+        )
 
 
 class ArrAdapter(Protocol):
@@ -223,8 +360,4 @@ class ArrAdapter(Protocol):
         skip_redownload: bool = True,
     ) -> None:
         """Remove all queue rows for `release` with the given blocklist/client flags."""
-        ...
-
-    def health(self) -> list[dict[str, Any]]:
-        """Return upstream health warnings."""
         ...

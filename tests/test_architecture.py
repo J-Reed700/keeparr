@@ -1,13 +1,18 @@
-"""Architectural invariant tests: strict layer DAG, heartbeat single source of truth, pure views."""
+"""Architectural invariant tests: strict layer DAG, allowlisted edges, cycle detection, heartbeat, views, server."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
 
 from keeparr.config import Config
 from keeparr.heartbeat import evaluate_health, write_heartbeat
-from keeparr.views import render_dashboard, render_prometheus_metrics
+from keeparr.ledger import Ledger
+from keeparr.server import make_handler
+from keeparr.views import human_review_items, render_dashboard, render_prometheus_metrics
 
 LAYER_OF = {
     "keeparr": 0,
@@ -32,6 +37,28 @@ LAYER_OF = {
     "keeparr.scheduler": 4,
 }
 
+# Every same-layer dependency must be explicitly justified and acyclic.
+ALLOWED_SAME_LAYER_EDGES: frozenset[tuple[str, str]] = frozenset(
+    {
+        # Layer 1: planner reads UnitState schema from ledger
+        ("keeparr.planner", "keeparr.ledger"),
+        # Layer 2: adapters package re-exports and shared base helpers; guards query read-only oracles
+        ("keeparr.adapters", "keeparr.adapters.base"),
+        ("keeparr.adapters", "keeparr.adapters.clients"),
+        ("keeparr.adapters", "keeparr.adapters.sonarr"),
+        ("keeparr.adapters", "keeparr.adapters.radarr"),
+        ("keeparr.adapters.clients", "keeparr.adapters.base"),
+        ("keeparr.adapters.sonarr", "keeparr.adapters.base"),
+        ("keeparr.adapters.radarr", "keeparr.adapters.base"),
+        ("keeparr.guards", "keeparr.adapters.base"),
+        ("keeparr.guards", "keeparr.adapters.clients"),
+        # Layer 3: runtime wires adapters + ledger into pipeline
+        ("keeparr.runtime", "keeparr.pipeline"),
+        # Layer 4: scheduler supervises HTTP server
+        ("keeparr.scheduler", "keeparr.server"),
+    }
+)
+
 
 def _module_name(pkg_root: Path, file_path: Path) -> str:
     rel = file_path.relative_to(pkg_root.parent).with_suffix("")
@@ -41,78 +68,205 @@ def _module_name(pkg_root: Path, file_path: Path) -> str:
     return ".".join(parts)
 
 
-def test_strict_acyclic_layer_boundaries() -> None:
-    """Enforce orthogonal layering: lower layers never import upper layers, zero cycles."""
-    pkg_root = Path(__file__).resolve().parent.parent / "keeparr"
-    violations: list[str] = []
+def _extract_keeparr_imports(mod: str, is_pkg_init: bool, tree: ast.AST) -> set[str]:
+    """Extract all `keeparr*` module targets imported by `tree`, including `from . import foo`."""
+    pkg = mod if is_pkg_init else mod.rsplit(".", 1)[0]
+    targets: set[str] = set()
 
-    for py_file in sorted(pkg_root.rglob("*.py")):
-        mod = _module_name(pkg_root, py_file)
-        assert mod in LAYER_OF, f"Unregistered module in LAYER_OF: {mod}"
-        src_layer = LAYER_OF[mod]
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("keeparr"):
+                    targets.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                base_parts = pkg.split(".")
+                up = node.level - 1
+                anchor = ".".join(base_parts[:-up]) if up > 0 else pkg
+                if node.module:
+                    full = f"{anchor}.{node.module}" if anchor else node.module
+                    targets.add(full)
+                    for alias in node.names:
+                        sub = f"{full}.{alias.name}"
+                        if sub in LAYER_OF:
+                            targets.add(sub)
+                else:
+                    # Handles `from . import foo` and `from .. import bar` where node.module is None
+                    for alias in node.names:
+                        cand = f"{anchor}.{alias.name}" if anchor else alias.name
+                        if cand in LAYER_OF:
+                            targets.add(cand)
+                        elif anchor in LAYER_OF:
+                            targets.add(anchor)
+            elif node.module and node.module.startswith("keeparr"):
+                targets.add(node.module)
+                for alias in node.names:
+                    sub = f"{node.module}.{alias.name}"
+                    if sub in LAYER_OF:
+                        targets.add(sub)
 
-        for node in ast.walk(tree):
-            targets: list[str] = []
-            if isinstance(node, ast.Import):
-                targets = [alias.name for alias in node.names if alias.name.startswith("keeparr")]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.level > 0:
-                    pkg_prefix = ".".join(mod.split(".")[:-node.level])
-                    targets = [f"{pkg_prefix}.{node.module}" if pkg_prefix else node.module]
-                elif node.module.startswith("keeparr"):
-                    targets = [node.module]
+    targets.discard(mod)
+    return {t for t in targets if t in LAYER_OF}
 
-            for tgt in targets:
-                tgt_layer = LAYER_OF.get(tgt)
-                if tgt_layer is None:
-                    continue
-                # Same-layer imports allowed only within Layer 2 (adapters/*) or Layer 1 (planner->ledger)
+
+def _find_cycles(graph: dict[str, set[str]]) -> list[list[str]]:
+    """Return any directed cycles found via 3-color DFS."""
+    white, gray, black = 0, 1, 2
+    color: dict[str, int] = {node: white for node in graph}
+    stack: list[str] = []
+    cycles: list[list[str]] = []
+
+    def dfs(node: str) -> None:
+        color[node] = gray
+        stack.append(node)
+        for nxt in sorted(graph.get(node, ())):
+            state = color.get(nxt, white)
+            if state == gray:
+                idx = stack.index(nxt)
+                cycles.append(stack[idx:] + [nxt])
+            elif state == white:
+                dfs(nxt)
+        stack.pop()
+        color[node] = black
+
+    for node in sorted(graph):
+        if color[node] == white:
+            dfs(node)
+    return cycles
+
+
+class ArchitectureTests(unittest.TestCase):
+    def test_strict_acyclic_layer_boundaries(self) -> None:
+        """Enforce orthogonal layering, explicit allowlisted same-layer edges, and zero cycles."""
+        pkg_root = Path(__file__).resolve().parent.parent / "keeparr"
+        violations: list[str] = []
+        graph: dict[str, set[str]] = {m: set() for m in LAYER_OF}
+
+        for py_file in sorted(pkg_root.rglob("*.py")):
+            mod = _module_name(pkg_root, py_file)
+            self.assertIn(mod, LAYER_OF, f"Unregistered module in LAYER_OF: {mod}")
+            src_layer = LAYER_OF[mod]
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            targets = _extract_keeparr_imports(mod, py_file.name == "__init__.py", tree)
+            graph[mod].update(targets)
+
+            for tgt in sorted(targets):
+                tgt_layer = LAYER_OF[tgt]
                 if tgt_layer > src_layer:
                     violations.append(f"{mod} (L{src_layer}) imports upward -> {tgt} (L{tgt_layer})")
+                elif tgt_layer == src_layer and (mod, tgt) not in ALLOWED_SAME_LAYER_EDGES:
+                    violations.append(
+                        f"{mod} (L{src_layer}) has non-allowlisted same-layer import -> {tgt} (L{tgt_layer})"
+                    )
 
-    assert not violations, "Layer violations detected:\n" + "\n".join(violations)
+        self.assertEqual(violations, [], "Layer violations detected:\n" + "\n".join(violations))
+
+        cycles = _find_cycles(graph)
+        self.assertEqual(cycles, [], f"Import cycles detected: {cycles}")
+
+    def test_relative_import_extractor_handles_module_none_and_cycle_detector(self) -> None:
+        tree = ast.parse("from . import base, clients\nfrom .. import config\n")
+        found = _extract_keeparr_imports("keeparr.adapters.sonarr", False, tree)
+        self.assertEqual(found, {"keeparr.adapters.base", "keeparr.adapters.clients", "keeparr.config"})
+
+        pkg_tree = ast.parse("from . import base\n")
+        pkg_found = _extract_keeparr_imports("keeparr.adapters", True, pkg_tree)
+        self.assertEqual(pkg_found, {"keeparr.adapters.base"})
+
+        cycles = _find_cycles({"a": {"b"}, "b": {"c"}, "c": {"a"}})
+        self.assertTrue(cycles)
+        self.assertEqual(cycles[0], ["a", "b", "c", "a"])
+
+    def test_heartbeat_single_source_of_truth(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(state_dir=td, interval_seconds=1800, pass_deadline_seconds=600)
+            missing = evaluate_health(cfg, now=1_000_000.0)
+            self.assertFalse(missing.ok)
+
+            write_heartbeat(cfg.state_dir, {"ts": 1_000_000.0, "consecutive_failures": 0, "state": "ok"})
+            fresh = evaluate_health(cfg, now=1_000_120.0)
+            self.assertTrue(fresh.ok)
+            self.assertEqual(fresh.age_seconds, 120.0)
+
+            stale = evaluate_health(cfg, now=1_005_000.0)
+            self.assertFalse(stale.ok)
+            self.assertIn("stale", stale.reason)
+
+            write_heartbeat(cfg.state_dir, {"ts": 1_000_000.0, "consecutive_failures": 5, "state": "error"})
+            failing = evaluate_health(cfg, now=1_000_010.0)
+            self.assertFalse(failing.ok)
+            self.assertIn("consecutive failures", failing.reason)
+
+    def test_views_render_clean_html_and_escaped_prometheus(self) -> None:
+        cfg = Config(apply=False)
+        report = {
+            "guards_ok": True,
+            "guards": [{"name": "storage", "ok": True, "detail": "<ok>"}],
+            "catalog_summary": {
+                'sonarr"1': {
+                    "missing_units": 3,
+                    "missing_items": 7,
+                    "upgrade_units": 1,
+                    "daily_units": 0,
+                    "queue_releases": 2,
+                    "queue_rows": 2,
+                }
+            },
+            "watched_titles_count": 4,
+            "triage_counts": {"human_review": 1},
+            "triage_actions": [
+                {
+                    "kind": "human_review",
+                    "service": "sonarr",
+                    "download_id": "abc123",
+                    "title": "Show <S01>",
+                    "reason": "ambiguous",
+                },
+                {
+                    "kind": "empty_import",
+                    "service": "sonarr",
+                    "download_id": "def456",
+                    "title": "Other",
+                    "reason": "empty",
+                },
+            ],
+            "planned_searches": [],
+        }
+        stats = {
+            "live_searches_24h": 5,
+            "daily_show_searches_24h": 0,
+            "upgrade_searches_24h": 1,
+            "tracked_units": 10,
+            "cooling_down_units": 2,
+        }
+        hb = {"ts": 1_700_000_000.0, "duration_s": 2.4}
+
+        self.assertEqual(len(human_review_items(report)), 1)
+        self.assertEqual(human_review_items(report)[0]["download_id"], "abc123")
+
+        html_doc = render_dashboard(cfg, report, stats, hb)
+        self.assertIn("SHADOW (APPLY=0)", html_doc)
+        self.assertIn("Show &lt;S01&gt;", html_doc)
+        self.assertIn("&lt;ok&gt;", html_doc)
+        self.assertIn("keeparr dismiss &lt;id&gt;", html_doc)
+        self.assertNotIn("docker exec keeparr", html_doc)
+
+        prom = render_prometheus_metrics(cfg, report, stats, hb)
+        self.assertIn('keeparr_missing_units{service="sonarr\\"1"} 3', prom)
+        self.assertIn("keeparr_live_searches_24h 5", prom)
+
+    def test_server_initializes_schema_once_and_sets_handler_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(state_dir=td, http_timeout_seconds=15)
+            with patch.object(Ledger, "_migrate", wraps=Ledger._migrate, autospec=True) as mock_mig:
+                handler_cls = make_handler(cfg)
+                self.assertEqual(mock_mig.call_count, 1)
+                self.assertEqual(handler_cls.timeout, 15.0)
+                # Subsequent read-only Ledger opens (as used by do_GET) must NOT run _migrate()
+                with Ledger(Path(td) / "keeparr.db", initialize=False, read_only=True) as ro:
+                    ro.summary_stats()
+                self.assertEqual(mock_mig.call_count, 1)
 
 
-def test_heartbeat_single_source_of_truth(tmp_path: Path) -> None:
-    cfg = Config(state_dir=str(tmp_path), interval_seconds=1800, pass_deadline_seconds=600)
-    missing = evaluate_health(cfg, now=1_000_000.0)
-    assert not missing.ok
-
-    write_heartbeat(cfg.state_dir, {"ts": 1_000_000.0, "consecutive_failures": 0, "state": "ok"})
-    fresh = evaluate_health(cfg, now=1_000_120.0)
-    assert fresh.ok
-    assert fresh.age_seconds == 120.0
-
-    stale = evaluate_health(cfg, now=1_005_000.0)
-    assert not stale.ok
-    assert "stale" in stale.reason
-
-    write_heartbeat(cfg.state_dir, {"ts": 1_000_000.0, "consecutive_failures": 5, "state": "error"})
-    failing = evaluate_health(cfg, now=1_000_010.0)
-    assert not failing.ok
-    assert "consecutive failures" in failing.reason
-
-
-def test_views_render_clean_html_and_escaped_prometheus() -> None:
-    cfg = Config(apply=False)
-    report = {
-        "guards_ok": True,
-        "guards": [{"name": "storage", "ok": True, "detail": "<ok>"}],
-        "catalog_summary": {'sonarr"1': {"missing_units": 3, "missing_items": 7, "upgrade_units": 1, "daily_units": 0, "queue_releases": 2, "queue_rows": 2}},
-        "watched_titles_count": 4,
-        "triage_counts": {"human_review": 1},
-        "triage_actions": [{"kind": "human_review", "service": "sonarr", "download_id": "abc123", "title": "Show <S01>", "reason": "ambiguous"}],
-        "planned_searches": [],
-    }
-    stats = {"live_searches_24h": 5, "daily_show_searches_24h": 0, "upgrade_searches_24h": 1, "tracked_units": 10, "cooling_down_units": 2}
-    hb = {"ts": 1_700_000_000.0, "duration_s": 2.4}
-
-    html_doc = render_dashboard(cfg, report, stats, hb)
-    assert "SHADOW (APPLY=0)" in html_doc
-    assert "Show &lt;S01&gt;" in html_doc
-    assert "&lt;ok&gt;" in html_doc
-
-    prom = render_prometheus_metrics(cfg, report, stats, hb)
-    assert 'keeparr_missing_units{service="sonarr\\"1"} 3' in prom
-    assert "keeparr_live_searches_24h 5" in prom
+if __name__ == "__main__":
+    unittest.main()

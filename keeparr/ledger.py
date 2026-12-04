@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
+from pathlib import Path
 import sqlite3
 import time
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
+from keeparr.config import Config
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -41,6 +44,7 @@ CREATE TABLE IF NOT EXISTS queue_triage (
     title             TEXT NOT NULL,
     action_count      INTEGER NOT NULL DEFAULT 0,
     last_action       TEXT NOT NULL DEFAULT '',
+    created_at        REAL NOT NULL DEFAULT 0,
     last_action_at    REAL NOT NULL DEFAULT 0
 );
 
@@ -88,12 +92,12 @@ class UnitState:
 def compute_backoff_seconds(
     attempts: int,
     unit_key: str,
-    schedule_hours: tuple[int, ...],
-    jitter_frac: float = 0.15,
+    schedule_hours: tuple[int, ...] = Config.backoff_hours,
+    jitter_frac: float = Config.backoff_jitter_frac,
 ) -> float:
     """Deterministic-jitter exponential backoff based on attempt count (1-indexed)."""
     if not schedule_hours:
-        schedule_hours = (24, 72, 168, 336, 720)
+        schedule_hours = Config.backoff_hours
     idx = min(max(0, attempts - 1), len(schedule_hours) - 1)
     base_s = schedule_hours[idx] * 3600.0
     if jitter_frac <= 0:
@@ -107,20 +111,65 @@ def compute_backoff_seconds(
 class Ledger:
     """Persistent SQLite WAL store for keeparr."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        initialize: bool = True,
+        read_only: bool = False,
+    ) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), timeout=10.0)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(SCHEMA_SQL)
-        self._migrate()
+        self.read_only = read_only
+        self._batch_depth = 0
+        if read_only:
+            self._conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=10.0)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA query_only=ON")
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+            self._conn.row_factory = sqlite3.Row
+            if initialize:
+                self._conn.executescript(SCHEMA_SQL)
+                self._migrate()
+            else:
+                self._conn.execute("PRAGMA busy_timeout=5000")
 
     def _migrate(self) -> None:
-        """Additive schema migration for existing v1.0 keeparr.db files."""
-        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(work_units)").fetchall()}
-        if "failing_at_search" not in cols:
+        """Additive schema migrations for existing keeparr.db files."""
+        work_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(work_units)").fetchall()}
+        if "failing_at_search" not in work_cols:
             self._conn.execute("ALTER TABLE work_units ADD COLUMN failing_at_search TEXT NOT NULL DEFAULT ''")
+
+        triage_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(queue_triage)").fetchall()}
+        if "created_at" not in triage_cols:
+            self._conn.execute("ALTER TABLE queue_triage ADD COLUMN created_at REAL NOT NULL DEFAULT 0")
+            self._conn.execute("UPDATE queue_triage SET created_at = last_action_at WHERE created_at = 0")
+
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_queue_triage_target ON queue_triage(service, target_id, created_at)"
+        )
+        self._conn.commit()
+
+    def _maybe_commit(self) -> None:
+        if self._batch_depth == 0:
             self._conn.commit()
+
+    @contextmanager
+    def batch(self) -> Iterator[Ledger]:
+        """Group multiple write operations into a single SQLite transaction."""
+        self._batch_depth += 1
+        try:
+            yield self
+            if self._batch_depth == 1:
+                self._conn.commit()
+        except BaseException:
+            if self._batch_depth == 1:
+                self._conn.rollback()
+            raise
+        finally:
+            self._batch_depth -= 1
 
     def close(self) -> None:
         self._conn.close()
@@ -157,7 +206,7 @@ class Ledger:
                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, '')""",
                 (unit_key, service, kind, title, target_id, int(is_daily), missing_count, now, now),
             )
-            self._conn.commit()
+            self._maybe_commit()
             return UnitState(unit_key, 0, missing_count, 0.0, 0.0)
 
         attempts = int(row["attempts"])
@@ -174,7 +223,7 @@ class Ledger:
                WHERE unit_key = ?""",
             (title, int(is_daily), missing_count, attempts, next_eligible, now, unit_key),
         )
-        self._conn.commit()
+        self._maybe_commit()
         return UnitState(
             unit_key=unit_key,
             attempts=attempts,
@@ -191,7 +240,7 @@ class Ledger:
         if not stale:
             return 0
         self._conn.executemany("DELETE FROM work_units WHERE unit_key = ?", [(k,) for k in stale])
-        self._conn.commit()
+        self._maybe_commit()
         return len(stale)
 
     def get_unit_state(self, unit_key: str) -> UnitState | None:
@@ -262,7 +311,7 @@ class Ledger:
             "UPDATE work_units SET attempts = 0, next_eligible_at = 0, failing_at_search = '' WHERE unit_key = ?",
             to_reset,
         )
-        self._conn.commit()
+        self._maybe_commit()
         return len(to_reset)
 
     def reset_unit_backoff(self, unit_key: str) -> bool:
@@ -270,7 +319,7 @@ class Ledger:
             "UPDATE work_units SET attempts = 0, next_eligible_at = 0, failing_at_search = '' WHERE unit_key = ?",
             (unit_key,),
         )
-        self._conn.commit()
+        self._maybe_commit()
         return cur.rowcount > 0
 
     def reset_all_backoffs(self, service: str | None = None) -> int:
@@ -283,10 +332,16 @@ class Ledger:
             cur = self._conn.execute(
                 "UPDATE work_units SET attempts = 0, next_eligible_at = 0, failing_at_search = ''"
             )
-        self._conn.commit()
+        self._maybe_commit()
         return cur.rowcount
 
     # ---- Stalled torrent strike counter ----
+
+    def get_stalled_strikes(self, download_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT strikes FROM stalled_strikes WHERE download_id = ?", (download_id,)
+        ).fetchone()
+        return int(row["strikes"]) if row else 0
 
     def record_stalled_strike(self, download_id: str, now: float | None = None) -> int:
         now = time.time() if now is None else now
@@ -298,22 +353,19 @@ class Ledger:
                    last_seen_at = excluded.last_seen_at""",
             (download_id, now),
         )
-        self._conn.commit()
-        row = self._conn.execute(
-            "SELECT strikes FROM stalled_strikes WHERE download_id = ?", (download_id,)
-        ).fetchone()
-        return int(row["strikes"]) if row else 1
+        self._maybe_commit()
+        return self.get_stalled_strikes(download_id)
 
     def clear_stalled_strike(self, download_id: str) -> None:
         self._conn.execute("DELETE FROM stalled_strikes WHERE download_id = ?", (download_id,))
-        self._conn.commit()
+        self._maybe_commit()
 
     def prune_stalled_strikes(self, active_download_ids: set[str]) -> None:
         rows = self._conn.execute("SELECT download_id FROM stalled_strikes").fetchall()
         stale = [(r["download_id"],) for r in rows if r["download_id"] not in active_download_ids]
         if stale:
             self._conn.executemany("DELETE FROM stalled_strikes WHERE download_id = ?", stale)
-            self._conn.commit()
+            self._maybe_commit()
 
     # ---- Rolling 24h budgets ----
 
@@ -345,10 +397,10 @@ class Ledger:
         now = time.time() if now is None else now
         since = now - window_seconds
         row = self._conn.execute(
-            """SELECT COUNT(*) FROM audit_log
-               WHERE dry_run = 0 AND category = 'triage' AND service = ?
-                 AND unit_key LIKE ? AND ts >= ?""",
-            (service, f"{service}:target:{target_id}:%", since),
+            """SELECT COALESCE(SUM(action_count), 0)
+               FROM queue_triage
+               WHERE service = ? AND target_id = ? AND created_at >= ?""",
+            (service, target_id, since),
         ).fetchone()
         return int(row[0])
 
@@ -367,15 +419,44 @@ class Ledger:
         tkey = f"{service}:target:{target_id}:{download_id}"
         if not dry_run:
             self._conn.execute(
-                """INSERT INTO queue_triage (triage_key, service, target_id, download_id, title, action_count, last_action, last_action_at)
-                   VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                """INSERT INTO queue_triage
+                   (triage_key, service, target_id, download_id, title, action_count, last_action, created_at, last_action_at)
+                   VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
                    ON CONFLICT(triage_key) DO UPDATE SET
                        action_count = action_count + 1,
                        last_action = excluded.last_action,
+                       created_at = CASE WHEN created_at = 0 THEN excluded.created_at ELSE created_at END,
                        last_action_at = excluded.last_action_at""",
-                (tkey, service, target_id, download_id, title, action, now),
+                (tkey, service, target_id, download_id, title, action, now, now),
             )
         self.record_audit("triage", service, tkey, action, dry_run, detail, now=now)
+
+    # ---- Retention hygiene ----
+
+    def prune_old_records(
+        self,
+        *,
+        audit_days: int = 90,
+        notif_days: int = 90,
+        now: float | None = None,
+    ) -> dict[str, int]:
+        """Delete expired rows from audit_log, queue_triage, and notifications."""
+        now = time.time() if now is None else now
+        audit_cutoff = now - audit_days * 86400.0
+        notif_cutoff = now - notif_days * 86400.0
+
+        cur_audit = self._conn.execute("DELETE FROM audit_log WHERE ts < ?", (audit_cutoff,))
+        cur_triage = self._conn.execute(
+            "DELETE FROM queue_triage WHERE last_action_at < ? AND created_at < ?",
+            (audit_cutoff, audit_cutoff),
+        )
+        cur_notif = self._conn.execute("DELETE FROM notifications WHERE last_sent_at < ?", (notif_cutoff,))
+        self._maybe_commit()
+        return {
+            "audit_log": cur_audit.rowcount,
+            "queue_triage": cur_triage.rowcount,
+            "notifications": cur_notif.rowcount,
+        }
 
     # ---- Audit & alerts & metadata ----
 
@@ -395,7 +476,7 @@ class Ledger:
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (now, category, service, unit_key, action, int(dry_run), detail),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def recent_audit(self, limit: int = 50) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -421,7 +502,7 @@ class Ledger:
                ON CONFLICT(alert_key) DO UPDATE SET last_sent_at = excluded.last_sent_at""",
             (alert_key, now),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def save_json(self, key: str, payload: Any) -> None:
         self._conn.execute(
@@ -429,7 +510,7 @@ class Ledger:
                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
             (key, json.dumps(payload, separators=(",", ":"))),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
     def load_json(self, key: str) -> Any:
         row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from keeparr import __version__
@@ -17,8 +17,21 @@ from keeparr.views import render_dashboard, render_prometheus_metrics
 log = logging.getLogger("keeparr.server")
 
 
+class _KeeparrHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def make_handler(cfg: Config) -> type[BaseHTTPRequestHandler]:
+    # Initialize SQLite schema/migrations once rather than on every HTTP GET.
+    with build_ledger(cfg):
+        pass
+
+    request_timeout = max(5.0, float(cfg.http_timeout_seconds))
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = request_timeout
+
         def log_message(self, fmt: str, *args: Any) -> None:
             log.debug("http %s - " + fmt, self.address_string(), *args)
 
@@ -50,7 +63,7 @@ def make_handler(cfg: Config) -> type[BaseHTTPRequestHandler]:
                 return
 
             hb = read_heartbeat(cfg.state_dir)
-            with build_ledger(cfg) as ledger:
+            with build_ledger(cfg, initialize=False, read_only=True) as ledger:
                 report = ledger.load_json("last_report") or {}
                 stats = ledger.summary_stats()
                 if path == "/":
@@ -102,7 +115,7 @@ def make_handler(cfg: Config) -> type[BaseHTTPRequestHandler]:
 
 
 def start_http_server(cfg: Config) -> ThreadingHTTPServer:
-    srv = ThreadingHTTPServer((cfg.http_host, cfg.http_port), make_handler(cfg))
+    srv = _KeeparrHTTPServer((cfg.http_host, cfg.http_port), make_handler(cfg))
     t = threading.Thread(target=srv.serve_forever, name="keeparr-http", daemon=True)
     t.start()
     log.info("HTTP status server listening on http://%s:%d", cfg.http_host, cfg.http_port)

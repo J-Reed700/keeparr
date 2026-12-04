@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import requests
@@ -9,7 +10,9 @@ import requests
 from keeparr.config import Config
 from keeparr.models import TorrentHealth, normalize_title
 
-from .base import ArrClientError, HttpClient
+from .base import ArrClientError, HttpClient, scrub_secrets
+
+log = logging.getLogger("keeparr.adapters.clients")
 
 
 class ProwlarrClient:
@@ -21,6 +24,15 @@ class ProwlarrClient:
             headers={"X-Api-Key": cfg.prowlarr_api_key},
             timeout=cfg.http_timeout_seconds,
         )
+
+    def close(self) -> None:
+        self.http.close()
+
+    def __enter__(self) -> ProwlarrClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def indexer_summary(self) -> dict[str, Any]:
         indexers = self.http.get_json("/api/v1/indexer")
@@ -47,6 +59,15 @@ class SabnzbdClient:
         self.api_key = cfg.sabnzbd_api_key
         self.http = http or HttpClient(cfg.sabnzbd_url, timeout=cfg.http_timeout_seconds)
 
+    def close(self) -> None:
+        self.http.close()
+
+    def __enter__(self) -> SabnzbdClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
     def active_count(self) -> int:
         data = self.http.get_json(
             "/api",
@@ -60,13 +81,22 @@ class SabnzbdClient:
 class QbitClient:
     """Read-only qBittorrent active download, stalled-state, and file-list oracle."""
 
-    def __init__(self, cfg: Config) -> None:
+    def __init__(self, cfg: Config, session: requests.Session | None = None) -> None:
         self.base_url = cfg.qbit_url.rstrip("/")
         self.user = cfg.qbit_user
         self.password = cfg.qbit_pass
         self.timeout = cfg.http_timeout_seconds
-        self.session = requests.Session()
+        self.session = session or requests.Session()
         self._logged_in = False
+
+    def close(self) -> None:
+        self.session.close()
+
+    def __enter__(self) -> QbitClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def _login(self) -> None:
         if not self.user:
@@ -80,6 +110,7 @@ class QbitClient:
         self._logged_in = True
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        extra_secrets = (self.password,) if self.password else ()
         try:
             if not self._logged_in and self.user:
                 self._login()
@@ -90,7 +121,8 @@ class QbitClient:
             resp.raise_for_status()
             return resp.json()
         except Exception as exc:
-            raise ArrClientError(f"qBittorrent query {path} failed: {exc}") from exc
+            safe_msg = scrub_secrets(str(exc), extra_secrets)
+            raise ArrClientError(f"qBittorrent query {path} failed: {safe_msg}") from exc
 
     def active_downloading_count(self) -> int:
         items = self._get("/api/v2/torrents/info", params={"filter": "downloading"})
@@ -115,7 +147,8 @@ class QbitClient:
                     files = self._get("/api/v2/torrents/files", params={"hash": ih})
                     if isinstance(files, list):
                         file_names = tuple(str(f.get("name") or "") for f in files if f.get("name"))
-                except ArrClientError:
+                except ArrClientError as exc:
+                    log.debug("qbit file list skipped for %s: %s", ih[:12], exc)
                     file_names = ()
             out[ih] = TorrentHealth(
                 infohash=ih,
@@ -138,6 +171,15 @@ class JellyfinClient:
             timeout=cfg.http_timeout_seconds,
         )
 
+    def close(self) -> None:
+        self.http.close()
+
+    def __enter__(self) -> JellyfinClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
     def active_watched_titles(self) -> set[str]:
         """Return normalized titles currently in Next Up or Resume across all Jellyfin users."""
         users = self.http.get_json("/Users")
@@ -154,7 +196,8 @@ class JellyfinClient:
             ):
                 try:
                     data = self.http.get_json(path)
-                except ArrClientError:
+                except ArrClientError as exc:
+                    log.debug("jellyfin watch query skipped for %s: %s", path, exc)
                     continue
                 for item in data.get("Items") or []:
                     raw = item.get("SeriesName") or item.get("Name") or ""

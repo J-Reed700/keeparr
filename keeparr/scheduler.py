@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import signal
 import subprocess
 import sys
@@ -14,15 +13,19 @@ from keeparr.config import Config
 from keeparr.heartbeat import write_heartbeat
 from keeparr.server import start_http_server
 
-logging.basicConfig(
-    level=os.environ.get("KEEPARR_LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
 log = logging.getLogger("keeparr.scheduler")
+
+
+def _configure_logging(level_name: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level_name.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
 
 def main() -> int:
     cfg = Config.from_env()
+    _configure_logging(cfg.log_level)
     stop = False
 
     def _handle_sig(signum: int, _frame: object) -> None:
@@ -88,6 +91,7 @@ def main() -> int:
                 time.sleep(min(2.0, max(0.1, end - time.time())))
     finally:
         srv.shutdown()
+        srv.server_close()
     return 0
 
 
