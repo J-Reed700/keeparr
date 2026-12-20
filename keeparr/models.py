@@ -11,10 +11,33 @@ import re
 from typing import Any
 
 
+_SECRET_QUERY_RE = re.compile(r"(apikey|api_key|token|password|passwd|pass)=[^&\s'\"]+", re.IGNORECASE)
+
+
 def normalize_title(raw: str) -> str:
     """Normalize a show or movie title for fuzzy cross-service matching."""
     s = re.sub(r"\(\d{4}\)", "", raw or "").lower()
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def scrub_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Redact query-string credentials and explicit secret literals from error strings."""
+    cleaned = _SECRET_QUERY_RE.sub(r"\1=REDACTED", text)
+    for secret in extra_secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "REDACTED")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class UnitState:
+    """Persistent backoff and missing-count state for one tracked WorkUnit."""
+
+    unit_key: str
+    attempts: int
+    last_missing: int
+    last_searched_at: float
+    next_eligible_at: float
 
 
 class PriorityTier(IntEnum):

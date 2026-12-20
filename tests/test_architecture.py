@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import ast
+import http.client
+import json
 from pathlib import Path
 import tempfile
+import threading
+from typing import Any
 import unittest
 from unittest.mock import patch
 
 from keeparr.config import Config
 from keeparr.heartbeat import evaluate_health, write_heartbeat
 from keeparr.ledger import Ledger
-from keeparr.server import make_handler
-from keeparr.views import human_review_items, render_dashboard, render_prometheus_metrics
+from keeparr.server import _KeeparrHTTPServer, make_handler
+from keeparr.views import _format_hb_timestamp, human_review_items, render_dashboard, render_prometheus_metrics
 
 LAYER_OF = {
     "keeparr": 0,
@@ -40,9 +44,7 @@ LAYER_OF = {
 # Every same-layer dependency must be explicitly justified and acyclic.
 ALLOWED_SAME_LAYER_EDGES: frozenset[tuple[str, str]] = frozenset(
     {
-        # Layer 1: planner reads UnitState schema from ledger
-        ("keeparr.planner", "keeparr.ledger"),
-        # Layer 2: adapters package re-exports and shared base helpers; guards query read-only oracles
+        # Layer 2: adapters package re-exports and shared base helpers; guards depend only on base protocols
         ("keeparr.adapters", "keeparr.adapters.base"),
         ("keeparr.adapters", "keeparr.adapters.clients"),
         ("keeparr.adapters", "keeparr.adapters.sonarr"),
@@ -51,7 +53,6 @@ ALLOWED_SAME_LAYER_EDGES: frozenset[tuple[str, str]] = frozenset(
         ("keeparr.adapters.sonarr", "keeparr.adapters.base"),
         ("keeparr.adapters.radarr", "keeparr.adapters.base"),
         ("keeparr.guards", "keeparr.adapters.base"),
-        ("keeparr.guards", "keeparr.adapters.clients"),
         # Layer 3: runtime wires adapters + ledger into pipeline
         ("keeparr.runtime", "keeparr.pipeline"),
         # Layer 4: scheduler supervises HTTP server
@@ -197,6 +198,85 @@ class ArchitectureTests(unittest.TestCase):
             self.assertFalse(failing.ok)
             self.assertIn("consecutive failures", failing.reason)
 
+    def test_heartbeat_rejects_non_finite_out_of_range_and_future_values(self) -> None:
+        now = 1_700_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(state_dir=td)
+            malformed: list[dict[str, Any]] = [
+                {"ts": now, "consecutive_failures": float("inf")},
+                {"ts": now, "consecutive_failures": float("nan")},
+                {"ts": now, "consecutive_failures": 10**30},
+                {"ts": now, "consecutive_failures": -3},
+                {"ts": 10**400, "consecutive_failures": 0},
+                {"ts": float("-inf"), "consecutive_failures": 0},
+                {"ts": -5, "consecutive_failures": 0},
+            ]
+            for hb in malformed:
+                write_heartbeat(td, hb)
+                status = evaluate_health(cfg, now=now)  # must not raise
+                self.assertFalse(status.ok, hb)
+                self.assertIn("malformed", status.reason, hb)
+
+            for ahead in (3600.0, 1e18):
+                write_heartbeat(td, {"ts": now + ahead, "consecutive_failures": 0})
+                future = evaluate_health(cfg, now=now)
+                self.assertFalse(future.ok, ahead)
+                self.assertIn("future", future.reason)
+
+            # Small clock skew between scheduler and health checker is tolerated
+            write_heartbeat(td, {"ts": now + 60, "consecutive_failures": 0})
+            self.assertTrue(evaluate_health(cfg, now=now).ok)
+
+        # Dashboard/Prometheus rendering must not crash on an unrepresentable timestamp either
+        huge = {"ts": 10**400}
+        self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", render_prometheus_metrics(Config(), {}, {}, huge))
+        self.assertIn("invalid", render_dashboard(Config(), {}, {}, huge))
+
+    def test_heartbeat_and_views_reject_falsy_non_numeric_and_boolean_values(self) -> None:
+        now = 1_700_000_000.0
+        bad_values: tuple[Any, ...] = ("", [], {}, True, False)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(state_dir=td)
+            for bad in bad_values:
+                for field, hb in (
+                    ("ts", {"ts": bad, "consecutive_failures": 0}),
+                    ("consecutive_failures", {"ts": now, "consecutive_failures": bad}),
+                ):
+                    with self.subTest(field=field, value=repr(bad)):
+                        write_heartbeat(td, hb)
+                        status = evaluate_health(cfg, now=now)
+                        self.assertFalse(status.ok)
+                        self.assertIn("malformed", status.reason)
+
+            # None still defaults to 0 (valid default for consecutive_failures; stale for missing ts)
+            write_heartbeat(td, {"ts": now, "consecutive_failures": None})
+            self.assertTrue(evaluate_health(cfg, now=now).ok)
+
+            write_heartbeat(td, {"ts": None, "consecutive_failures": 0})
+            null_ts_status = evaluate_health(cfg, now=now)
+            self.assertFalse(null_ts_status.ok)
+            self.assertIn("stale", null_ts_status.reason)
+
+        for ok_never in (None, 0, 0.0, "0", "0.0"):
+            with self.subTest(never_value=repr(ok_never)):
+                self.assertEqual(_format_hb_timestamp(ok_never), "never")
+                self.assertIn("Last pass: never", render_dashboard(Config(), {}, {}, {"ts": ok_never}))
+
+        for bad in bad_values:
+            with self.subTest(invalid_ts=repr(bad)):
+                self.assertEqual(_format_hb_timestamp(bad), "invalid")
+                dash = render_dashboard(Config(), {}, {}, {"ts": bad})
+                self.assertIn("Last pass: invalid", dash)
+                self.assertNotIn("Last pass: never", dash)
+                prom = render_prometheus_metrics(Config(), {}, {}, {"ts": bad})
+                self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", prom)
+
+        with self.subTest(invalid_ts="-1"):
+            self.assertEqual(_format_hb_timestamp(-1), "invalid")
+            dash = render_dashboard(Config(), {}, {}, {"ts": -1})
+            self.assertIn("Last pass: invalid", dash)
+            self.assertNotIn("Last pass: never", dash)
+
     def test_views_render_clean_html_and_escaped_prometheus(self) -> None:
         cfg = Config(apply=False)
         report = {
@@ -255,6 +335,53 @@ class ArchitectureTests(unittest.TestCase):
         self.assertIn('keeparr_missing_units{service="sonarr\\"1"} 3', prom)
         self.assertIn("keeparr_live_searches_24h 5", prom)
 
+        # Verify Prometheus metric families are grouped contiguously (not interleaved across services)
+        multi_report = {
+            "guards_ok": True,
+            "catalog_summary": {
+                "sonarr": {"missing_units": 3, "missing_items": 7, "upgrade_units": 1, "queue_releases": 2},
+                "radarr": {"missing_units": 5, "missing_items": 5, "upgrade_units": 2, "queue_releases": 1},
+            },
+            "triage_counts": {"active_ok": 2, "human_review": 1},
+        }
+        multi_prom = render_prometheus_metrics(cfg, multi_report, stats, hb)
+        self.assertIn("# TYPE keeparr_missing_units gauge", multi_prom)
+        self.assertIn("# TYPE keeparr_triage_releases gauge", multi_prom)
+        metric_order = [
+            line.split("{", 1)[0].split(" ", 1)[0]
+            for line in multi_prom.splitlines()
+            if line and not line.startswith("#")
+        ]
+        # Each metric name must appear in a single contiguous block
+        seen: set[str] = set()
+        prev_name = ""
+        for name in metric_order:
+            if name != prev_name:
+                self.assertNotIn(name, seen, f"Interleaved Prometheus metric family: {name}")
+                seen.add(name)
+                prev_name = name
+
+        # Malformed/non-finite heartbeat fields must not crash dashboard, Prometheus, or bypass health checks
+        bad_hb = {"ts": "not-a-timestamp", "duration_s": "<script>", "consecutive_failures": "oops"}
+        bad_html = render_dashboard(cfg, report, stats, bad_hb)
+        self.assertIn("invalid", bad_html)
+        self.assertIn("&lt;script&gt;", bad_html)
+        self.assertNotIn("<script>", bad_html)
+        bad_prom = render_prometheus_metrics(cfg, report, stats, bad_hb)
+        self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", bad_prom)
+        nan_prom = render_prometheus_metrics(cfg, report, stats, {"ts": "nan"})
+        self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", nan_prom)
+        with tempfile.TemporaryDirectory() as td:
+            write_heartbeat(td, bad_hb)
+            bad_status = evaluate_health(Config(state_dir=td), now=1_700_000_000.0)
+            self.assertFalse(bad_status.ok)
+            self.assertIn("malformed", bad_status.reason)
+
+            write_heartbeat(td, {"ts": "nan", "consecutive_failures": 0})
+            nan_status = evaluate_health(Config(state_dir=td), now=1_700_000_000.0)
+            self.assertFalse(nan_status.ok)
+            self.assertIn("malformed", nan_status.reason)
+
     def test_server_initializes_schema_once_and_sets_handler_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg = Config(state_dir=td, http_timeout_seconds=15)
@@ -266,6 +393,43 @@ class ArchitectureTests(unittest.TestCase):
                 with Ledger(Path(td) / "keeparr.db", initialize=False, read_only=True) as ro:
                     ro.summary_stats()
                 self.assertEqual(mock_mig.call_count, 1)
+
+    def test_server_unknown_path_returns_404_without_opening_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(state_dir=td)
+            srv = _KeeparrHTTPServer(("127.0.0.1", 0), make_handler(cfg))
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch("keeparr.server.build_ledger", side_effect=AssertionError("must not open ledger")) as mocked:
+                    for path in ("/unknown", "/does-not-exist?foo=bar"):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        try:
+                            conn.request("GET", path)
+                            resp = conn.getresponse()
+                            body = json.loads(resp.read().decode("utf-8"))
+                        finally:
+                            conn.close()
+                        self.assertEqual(resp.status, 404, path)
+                        self.assertEqual(body, {"error": "not found"}, path)
+                    self.assertEqual(mocked.call_count, 0)
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", "/metrics")
+                    resp = conn.getresponse()
+                    metrics_body = resp.read().decode("utf-8")
+                    content_type = resp.getheader("Content-Type")
+                finally:
+                    conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(content_type, "text/plain; version=0.0.4; charset=utf-8")
+                self.assertIn("keeparr_apply_mode ", metrics_body)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=5)
 
 
 if __name__ == "__main__":

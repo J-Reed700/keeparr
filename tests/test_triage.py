@@ -165,6 +165,31 @@ class TriageTests(unittest.TestCase):
             TriageKind.HUMAN_REVIEW,
         )
 
+    def test_classify_release_short_circuits_before_disk_and_manual_import_io(self) -> None:
+        cfg = Config(block_malware_torrents=True, auto_manual_import=True, check_paths_on_disk=True)
+        rel = _rel(tracked_state="importBlocked", messages=("Automatic import is not possible.",))
+        io_calls: list[str] = []
+
+        def _fail_exists(_path: str) -> bool:
+            io_calls.append("path_exists")
+            return True
+
+        def _fail_manual(_rel: QueueRelease) -> list[ManualImportCandidate]:
+            io_calls.append("manual_import")
+            return []
+
+        mal = TorrentHealth("abc", "downloading", 1000, 3, 0.2, ("Show.S01E01.mkv.exe",))
+        decision = classify_release(
+            rel,
+            cfg,
+            now=1_000_000.0 + 10_000.0,
+            path_exists_fn=_fail_exists,
+            manual_import_fn=_fail_manual,
+            torrent_health=mal,
+        )
+        self.assertEqual(decision.kind, TriageKind.MALWARE_TRAP)
+        self.assertEqual(io_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

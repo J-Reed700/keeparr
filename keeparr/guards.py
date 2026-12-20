@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import os
 from pathlib import Path
 from typing import Any, Callable
 
-from keeparr.adapters.base import ArrAdapter, ArrClientError
-from keeparr.adapters.clients import ProwlarrClient, QbitClient, SabnzbdClient
+from keeparr.adapters.base import (
+    ArrClientError,
+    CommandCountOracle,
+    DownloadQueueOracle,
+    IndexerOracle,
+    TorrentCountOracle,
+)
 from keeparr.config import Config
 from keeparr.models import GuardCheck
 
@@ -39,6 +45,24 @@ def _free_gib(path: str) -> float:
     return (st.f_bavail * st.f_frsize) / (1024 ** 3)
 
 
+def _check_free_floor(
+    path: str,
+    min_gib: float,
+    *,
+    metric_key: str,
+    metrics: dict[str, Any],
+    problems: list[str],
+    free_gib_fn: Callable[[str], float],
+) -> None:
+    try:
+        free = free_gib_fn(path)
+        metrics[metric_key] = round(free, 1)
+        if free < min_gib:
+            problems.append(f"{path} free {free:.1f} GiB < {min_gib:.0f} GiB floor")
+    except OSError as exc:
+        problems.append(f"statvfs({path}) failed: {exc}")
+
+
 def check_storage(
     cfg: Config,
     *,
@@ -58,29 +82,27 @@ def check_storage(
             metrics["storage_fstype"] = fs
             if cfg.require_mergerfs and fs != "fuse.mergerfs":
                 problems.append(f"{cfg.storage_path} fstype={fs!r} (expected fuse.mergerfs)")
-            try:
-                free = free_gib_fn(cfg.storage_path)
-                metrics["storage_free_gib"] = round(free, 1)
-                if free < cfg.min_storage_free_gib:
-                    problems.append(
-                        f"{cfg.storage_path} free {free:.1f} GiB < {cfg.min_storage_free_gib:.0f} GiB floor"
-                    )
-            except OSError as exc:
-                problems.append(f"statvfs({cfg.storage_path}) failed: {exc}")
+            _check_free_floor(
+                cfg.storage_path,
+                cfg.min_storage_free_gib,
+                metric_key="storage_free_gib",
+                metrics=metrics,
+                problems=problems,
+                free_gib_fn=free_gib_fn,
+            )
 
     if cfg.scratch_path and cfg.min_scratch_free_gib > 0:
         if not Path(cfg.scratch_path).exists():
             problems.append(f"{cfg.scratch_path} does not exist")
         else:
-            try:
-                scratch_free = free_gib_fn(cfg.scratch_path)
-                metrics["scratch_free_gib"] = round(scratch_free, 1)
-                if scratch_free < cfg.min_scratch_free_gib:
-                    problems.append(
-                        f"{cfg.scratch_path} free {scratch_free:.1f} GiB < {cfg.min_scratch_free_gib:.0f} GiB floor"
-                    )
-            except OSError as exc:
-                problems.append(f"statvfs({cfg.scratch_path}) failed: {exc}")
+            _check_free_floor(
+                cfg.scratch_path,
+                cfg.min_scratch_free_gib,
+                metric_key="scratch_free_gib",
+                metrics=metrics,
+                problems=problems,
+                free_gib_fn=free_gib_fn,
+            )
 
     if problems:
         return GuardCheck(name="storage", ok=False, detail="; ".join(problems), metrics=metrics)
@@ -97,9 +119,9 @@ def check_storage(
 def check_backpressure(
     cfg: Config,
     *,
-    adapters: list[ArrAdapter],
-    sab: SabnzbdClient | None = None,
-    qbit: QbitClient | None = None,
+    adapters: Sequence[CommandCountOracle],
+    sab: DownloadQueueOracle | None = None,
+    qbit: TorrentCountOracle | None = None,
 ) -> GuardCheck:
     """Verify download clients and *arr command queues have headroom."""
     metrics: dict[str, Any] = {"sab_active": 0, "qbit_active": 0, "arr_active_commands": 0}
@@ -152,7 +174,7 @@ def check_backpressure(
     )
 
 
-def check_indexers(cfg: Config, prowlarr: ProwlarrClient | None = None) -> GuardCheck:
+def check_indexers(cfg: Config, prowlarr: IndexerOracle | None = None) -> GuardCheck:
     """Verify at least one Prowlarr indexer is healthy before consuming backoff timers."""
     if not cfg.require_healthy_indexer or prowlarr is None:
         return GuardCheck(name="indexers", ok=True, detail="prowlarr guard disabled/unconfigured")

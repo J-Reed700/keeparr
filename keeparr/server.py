@@ -62,9 +62,30 @@ def make_handler(cfg: Config) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
-            hb = read_heartbeat(cfg.state_dir)
+            if path not in ("/", "/status", "/plan", "/history", "/metrics"):
+                self._send_json(404, {"error": "not found"})
+                return
+
             with build_ledger(cfg, initialize=False, read_only=True) as ledger:
+                if path == "/history":
+                    self._send_json(200, {"audit": ledger.recent_audit(100)})
+                    return
+
                 report = ledger.load_json("last_report") or {}
+                if path == "/plan":
+                    self._send_json(
+                        200,
+                        {
+                            "apply": cfg.apply,
+                            "guards_ok": report.get("guards_ok"),
+                            "skipped_reason": report.get("skipped_reason"),
+                            "planned_searches": report.get("planned_searches", []),
+                            "triage_actions": report.get("triage_actions", []),
+                        },
+                    )
+                    return
+
+                hb = read_heartbeat(cfg.state_dir)
                 stats = ledger.summary_stats()
                 if path == "/":
                     page = render_dashboard(cfg, report, stats, hb).encode("utf-8")
@@ -89,19 +110,6 @@ def make_handler(cfg: Config) -> type[BaseHTTPRequestHandler]:
                             "last_report": report,
                         },
                     )
-                elif path == "/plan":
-                    self._send_json(
-                        200,
-                        {
-                            "apply": cfg.apply,
-                            "guards_ok": report.get("guards_ok"),
-                            "skipped_reason": report.get("skipped_reason"),
-                            "planned_searches": report.get("planned_searches", []),
-                            "triage_actions": report.get("triage_actions", []),
-                        },
-                    )
-                elif path == "/history":
-                    self._send_json(200, {"audit": ledger.recent_audit(100)})
                 elif path == "/metrics":
                     self._send(
                         200,

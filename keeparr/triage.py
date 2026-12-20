@@ -65,12 +65,7 @@ def _msg_matches(messages: tuple[str, ...], needles: tuple[str, ...]) -> bool:
 
 def detect_malware_files(file_names: tuple[str, ...]) -> list[str]:
     """Return any filenames ending with dangerous executable/shortcut extensions."""
-    bad = []
-    for name in file_names:
-        low = name.strip().lower()
-        if any(low.endswith(ext) for ext in MALWARE_EXTENSIONS):
-            bad.append(name)
-    return bad
+    return [name for name in file_names if name.strip().lower().endswith(MALWARE_EXTENSIONS)]
 
 
 def is_qbit_stalled(torrent: TorrentHealth) -> bool:
@@ -302,14 +297,14 @@ def classify_release(
     now = time.time() if now is None else now
     age_hours = (now - release.added_epoch) / 3600.0 if release.added_epoch > 0 else 999.0
 
-    for decision in (
-        _rule_malware_trap(release, cfg, torrent_health),
-        _rule_qbit_stalled(
+    rules: tuple[Callable[[], TriageDecision | None], ...] = (
+        lambda: _rule_malware_trap(release, cfg, torrent_health),
+        lambda: _rule_qbit_stalled(
             release, cfg, torrent_health, stalled_strikes=stalled_strikes, prior_target_retries=prior_target_retries
         ),
-        _rule_healthy_active(release),
-        _rule_failed_download(release, cfg, prior_target_retries=prior_target_retries),
-        _rule_completed_import_issue(
+        lambda: _rule_healthy_active(release),
+        lambda: _rule_failed_download(release, cfg, prior_target_retries=prior_target_retries),
+        lambda: _rule_completed_import_issue(
             release,
             cfg,
             age_hours=age_hours,
@@ -317,8 +312,12 @@ def classify_release(
             manual_import_fn=manual_import_fn,
             prior_target_retries=prior_target_retries,
         ),
-        _rule_fallback_stalled(release, cfg, age_hours=age_hours, prior_target_retries=prior_target_retries),
-    ):
+        lambda: _rule_fallback_stalled(
+            release, cfg, age_hours=age_hours, prior_target_retries=prior_target_retries
+        ),
+    )
+    for rule in rules:
+        decision = rule()
         if decision is not None:
             return decision
 

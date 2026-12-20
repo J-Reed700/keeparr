@@ -2,23 +2,12 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from keeparr.config import Config
-from keeparr.models import ManualImportCandidate, QueueRelease, UnitKind, WorkUnit
+from keeparr.models import UnitKind, WorkUnit
 
-from .base import (
-    ArrClientError,
-    BaseArrAdapter,
-    HttpClient,
-    fetch_grouped_queue,
-    fetch_tag_map,
-    inspect_arr_manual_import,
-    parse_iso_epoch,
-)
-
-log = logging.getLogger("keeparr.adapters.radarr")
+from .base import BaseArrAdapter, HttpClient, parse_iso_epoch
 
 ACTIVE_COMMAND_NAMES = frozenset({"MoviesSearch", "MissingMoviesSearch", "ManualImport"})
 
@@ -28,132 +17,85 @@ class RadarrAdapter(BaseArrAdapter):
 
     name = "radarr"
     active_command_names = ACTIVE_COMMAND_NAMES
+    queue_target_id_field = "movieId"
+    queue_include_unknown_param = "includeUnknownMovieItems"
+    manual_import_id_param = "movieId"
+    manual_import_entity_key = "movie"
+    manual_import_require_episodes = False
 
     def __init__(self, cfg: Config, http: HttpClient | None = None) -> None:
-        self.cfg = cfg
-        self.http = http or HttpClient(
-            cfg.radarr_url,
-            headers={"X-Api-Key": cfg.radarr_api_key},
-            timeout=cfg.http_timeout_seconds,
+        super().__init__(cfg, base_url=cfg.radarr_url, api_key=cfg.radarr_api_key, http=http)
+
+    def _build_movie_unit(
+        self,
+        movie: dict[str, Any],
+        tag_map: dict[int, str],
+        exclude: set[str],
+        *,
+        is_upgrade: bool,
+    ) -> WorkUnit | None:
+        mid = int(movie.get("id") or 0)
+        if mid <= 0:
+            return None
+        t_names = self._item_tags(movie, tag_map)
+        if t_names & exclude:
+            return None
+        title = str(movie.get("title") or f"movie-{mid}")
+        year = movie.get("year")
+        base_label = f"{title} ({year})" if year else title
+        return WorkUnit(
+            key=f"radarr:upgrade:movie:{mid}" if is_upgrade else f"radarr:movie:{mid}",
+            service=self.name,
+            kind=UnitKind.MOVIE,
+            title=f"[Upgrade] {base_label}" if is_upgrade else base_label,
+            target_id=mid,
+            series_title=title,
+            missing_count=1,
+            total_count=1,
+            is_daily=False,
+            is_upgrade=is_upgrade,
+            added_epoch=parse_iso_epoch(movie.get("added")),
+            tags=tuple(sorted(t_names)),
         )
 
     def list_missing_units(self) -> list[WorkUnit]:
-        tag_map = fetch_tag_map(self.http)
+        tag_map = self._get_tag_map()
         movies = self.http.get_json("/api/v3/movie")
         exclude = set(self.cfg.exclude_tags)
         units: list[WorkUnit] = []
         for m in movies:
             if not m.get("monitored") or m.get("hasFile") or not m.get("isAvailable"):
                 continue
-            mid = int(m["id"])
-            t_names = {tag_map[tid] for tid in (m.get("tags") or []) if tid in tag_map}
-            if t_names & exclude:
-                continue
-            title = str(m.get("title") or f"movie-{mid}")
-            year = m.get("year")
-            label = f"{title} ({year})" if year else title
-            units.append(
-                WorkUnit(
-                    key=f"radarr:movie:{mid}",
-                    service=self.name,
-                    kind=UnitKind.MOVIE,
-                    title=label,
-                    target_id=mid,
-                    series_title=title,
-                    missing_count=1,
-                    total_count=1,
-                    is_daily=False,
-                    added_epoch=parse_iso_epoch(m.get("added")),
-                    tags=tuple(sorted(t_names)),
-                )
-            )
+            unit = self._build_movie_unit(m, tag_map, exclude, is_upgrade=False)
+            if unit is not None:
+                units.append(unit)
         return units
 
     def list_cutoff_upgrade_units(self) -> list[WorkUnit]:
         if not self.cfg.enable_cutoff_upgrades:
             return []
-        try:
-            data = self.http.get_json(
-                "/api/v3/wanted/cutoff",
-                params={
-                    "page": 1,
-                    "pageSize": self.cfg.upgrade_cutoff_sample_limit,
-                    "monitored": "true",
-                    "sortKey": "date",
-                    "sortDirection": "descending",
-                },
-            )
-        except ArrClientError as exc:
-            log.warning("radarr cutoff upgrade lookup failed: %s", exc)
+        records = self._fetch_cutoff_records(
+            {
+                "page": 1,
+                "pageSize": self.cfg.upgrade_cutoff_sample_limit,
+                "monitored": "true",
+                "sortKey": "date",
+                "sortDirection": "descending",
+            }
+        )
+        if not records:
             return []
-        tag_map = fetch_tag_map(self.http)
+        tag_map = self._get_tag_map()
         exclude = set(self.cfg.exclude_tags)
         units: list[WorkUnit] = []
-        for m in data.get("records") or []:
-            mid = int(m.get("id") or 0)
-            if mid <= 0:
-                continue
-            t_names = {tag_map[tid] for tid in (m.get("tags") or []) if tid in tag_map}
-            if t_names & exclude:
-                continue
-            title = str(m.get("title") or f"movie-{mid}")
-            year = m.get("year")
-            label = f"[Upgrade] {title} ({year})" if year else f"[Upgrade] {title}"
-            units.append(
-                WorkUnit(
-                    key=f"radarr:upgrade:movie:{mid}",
-                    service=self.name,
-                    kind=UnitKind.MOVIE,
-                    title=label,
-                    target_id=mid,
-                    series_title=title,
-                    missing_count=1,
-                    total_count=1,
-                    is_daily=False,
-                    is_upgrade=True,
-                    added_epoch=parse_iso_epoch(m.get("added")),
-                    tags=tuple(sorted(t_names)),
-                )
-            )
+        for m in records:
+            unit = self._build_movie_unit(m, tag_map, exclude, is_upgrade=True)
+            if unit is not None:
+                units.append(unit)
         return units
-
-    def list_queue(self) -> list[QueueRelease]:
-        return fetch_grouped_queue(
-            self.http,
-            service=self.name,
-            target_id_field="movieId",
-            include_unknown_param="includeUnknownMovieItems",
-        )
-
-    def inspect_manual_import(self, release: QueueRelease) -> list[ManualImportCandidate]:
-        return inspect_arr_manual_import(
-            self.http,
-            release,
-            id_param="movieId",
-            entity_key="movie",
-            require_episodes=False,
-        )
 
     def trigger_search(self, unit: WorkUnit) -> dict[str, Any]:
         return self.http.post_json(
             "/api/v3/command",
             {"name": "MoviesSearch", "movieIds": [unit.target_id]},
-        )
-
-    def execute_manual_import(self, files: tuple[ManualImportCandidate, ...]) -> dict[str, Any]:
-        payload_files = [
-            {
-                "path": f.path,
-                "movieId": f.target_id,
-                "quality": f.quality,
-                "languages": f.languages,
-                "releaseGroup": f.release_group or "",
-                "downloadId": f.download_id,
-                "indexerFlags": f.indexer_flags,
-            }
-            for f in files
-        ]
-        return self.http.post_json(
-            "/api/v3/command",
-            {"name": "ManualImport", "files": payload_files, "importMode": "auto"},
         )

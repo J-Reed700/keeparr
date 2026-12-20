@@ -47,6 +47,25 @@ class LedgerTests(unittest.TestCase):
                 self.assertEqual(ledger.get_unit_state("sonarr:season:10:1").attempts, 1)
                 self.assertEqual(ledger.searches_in_window(86400.0, now=now), (1, 0, 0))
 
+                # Verify single-query category aggregation across regular, daily, and upgrade searches
+                ledger.record_search(
+                    "sonarr:season:11:1", "sonarr", True, (24,), 0.0, dry_run=False, detail="daily", now=now
+                )
+                ledger.record_search(
+                    "sonarr:upgrade:season:12:1",
+                    "sonarr",
+                    False,
+                    (24,),
+                    0.0,
+                    dry_run=False,
+                    detail="upgrade",
+                    is_upgrade=True,
+                    now=now,
+                )
+                self.assertEqual(ledger.searches_in_window(86400.0, now=now), (3, 1, 1))
+                self.assertEqual(ledger.record_stalled_strike("dl_hash", now=now), 1)
+                self.assertEqual(ledger.record_stalled_strike("dl_hash", now=now + 10), 2)
+
                 # Missing count drops (5 -> 2): progress detected -> backoff resets automatically!
                 st_prog = ledger.sync_unit(
                     "sonarr:season:10:1", "sonarr", "season", "Show S01", 10, False, 2, now=now + 60
@@ -153,6 +172,47 @@ class LedgerTests(unittest.TestCase):
                 self.assertEqual(ro.summary_stats(now=now)["tracked_units"], 2)
                 with self.assertRaises(sqlite3.OperationalError):
                     ro.save_json("forbidden", {"x": 1})
+
+    def test_progress_reset_clears_failing_at_search(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "keeparr.db"
+            now = 1_700_000_000.0
+            key = "sonarr:season:10:1"
+            with Ledger(db) as ledger:
+                ledger.sync_unit(key, "sonarr", "season", "Show S01", 10, False, 5, now=now)
+                ledger.record_search(
+                    key,
+                    "sonarr",
+                    False,
+                    (24, 72),
+                    0.0,
+                    dry_run=False,
+                    detail="live",
+                    failing_indexers=("IndexerB", "IndexerA"),
+                    now=now,
+                )
+                row = ledger._conn.execute(
+                    "SELECT failing_at_search FROM work_units WHERE unit_key = ?", (key,)
+                ).fetchone()
+                self.assertEqual(row["failing_at_search"], "IndexerA,IndexerB")
+
+                # Syncing without progress preserves failing_at_search and backoff
+                st_same = ledger.sync_unit(key, "sonarr", "season", "Show S01", 10, False, 5, now=now + 60)
+                self.assertEqual(st_same.attempts, 1)
+                row = ledger._conn.execute(
+                    "SELECT failing_at_search FROM work_units WHERE unit_key = ?", (key,)
+                ).fetchone()
+                self.assertEqual(row["failing_at_search"], "IndexerA,IndexerB")
+
+                # Missing count drops (5 -> 2): progress resets backoff AND clears failing_at_search
+                st_prog = ledger.sync_unit(key, "sonarr", "season", "Show S01", 10, False, 2, now=now + 120)
+                self.assertEqual(st_prog.attempts, 0)
+                self.assertEqual(st_prog.next_eligible_at, 0.0)
+                row = ledger._conn.execute(
+                    "SELECT failing_at_search FROM work_units WHERE unit_key = ?", (key,)
+                ).fetchone()
+                self.assertEqual(row["failing_at_search"], "")
+                self.assertEqual(ledger.reset_backoffs_for_recovered_indexers({"IndexerA"}, now=now + 120), 0)
 
 
 if __name__ == "__main__":

@@ -11,8 +11,11 @@ from collections import Counter
 import time
 
 from keeparr.config import Config
-from keeparr.ledger import UnitState
-from keeparr.models import PlannedSearch, PriorityTier, UnitKind, WorkUnit, normalize_title
+from keeparr.models import PlannedSearch, PriorityTier, UnitKind, UnitState, WorkUnit, normalize_title
+
+
+def _plan_sort_key(item: PlannedSearch) -> tuple[int, float, str]:
+    return (int(item.tier), -item.score, item.unit.key)
 
 
 def classify_tier(unit: WorkUnit, cfg: Config) -> PriorityTier:
@@ -105,7 +108,7 @@ def _collect_eligible_candidates(
             PlannedSearch(unit=unit, tier=tier, score=sc, attempts=attempts, reason=reason, watched_boost=watched)
         )
 
-    candidates.sort(key=lambda p: (int(p.tier), -p.score, p.unit.key))
+    candidates.sort(key=_plan_sort_key)
     return candidates
 
 
@@ -242,5 +245,5 @@ def build_search_plan(
         service_counts=service_counts,
     )
 
-    selected.sort(key=lambda p: (int(p.tier), -p.score, p.unit.key))
+    selected.sort(key=_plan_sort_key)
     return selected
