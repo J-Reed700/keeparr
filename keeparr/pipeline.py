@@ -2,17 +2,35 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Sequence
+from contextlib import nullcontext
 import logging
 import os
 import time
 from typing import Callable
 
-from keeparr.adapters.base import ArrAdapter, ArrClientError
-from keeparr.adapters.clients import JellyfinClient, ProwlarrClient, QbitClient, SabnzbdClient
+from keeparr.adapters.base import (
+    ArrAdapter,
+    ArrClientError,
+    DownloadQueueOracle,
+    IndexerOracle,
+    TorrentOracle,
+    WatchOracle,
+)
 from keeparr.config import Config
 from keeparr.guards import check_backpressure, check_indexers, check_storage
-from keeparr.ledger import Ledger, UnitState
-from keeparr.models import CycleReport, GuardCheck, PlannedSearch, TorrentHealth, TriageKind, WorkUnit
+from keeparr.ledger import Ledger
+from keeparr.models import (
+    CycleReport,
+    GuardCheck,
+    PlannedSearch,
+    QueueRelease,
+    TorrentHealth,
+    TriageKind,
+    UnitState,
+    WorkUnit,
+)
 from keeparr.notify import send_alert
 from keeparr.planner import build_search_plan
 from keeparr.triage import classify_release, is_qbit_stalled
@@ -50,7 +68,7 @@ def _handle_indexer_recovery(
                     f"reset {reset_n} unit(s) after indexer recovery",
                     now=now,
                 )
-    if g_idx.metrics and not read_only:
+    if g_idx.metrics and not read_only and (apply or not recovered):
         ledger.save_json("last_failing_indexers", sorted(failing_now))
 
     if failing_now and not read_only:
@@ -70,8 +88,8 @@ def _collect_oracles(
     cfg: Config,
     report: CycleReport,
     *,
-    jellyfin: JellyfinClient | None,
-    qbit: QbitClient | None,
+    jellyfin: WatchOracle | None,
+    qbit: TorrentOracle | None,
 ) -> tuple[set[str], dict[str, TorrentHealth]]:
     """Query optional read-only watch-history and torrent-health oracles (best-effort)."""
     watched_titles: set[str] = set()
@@ -102,10 +120,91 @@ def _read_unit_state_readonly(ledger: Ledger, unit: WorkUnit) -> UnitState:
     return existing
 
 
+def _sync_adapter_catalog(
+    ad: ArrAdapter,
+    cfg: Config,
+    ledger: Ledger,
+    unit_states: dict[str, UnitState],
+    *,
+    read_only: bool,
+    now: float,
+) -> tuple[list[WorkUnit], list[WorkUnit], int]:
+    """Fetch missing & cutoff-upgrade units for one adapter and sync them into the ledger."""
+    missing_units = ad.list_missing_units()
+    upgrade_units = ad.list_cutoff_upgrade_units() if cfg.enable_cutoff_upgrades else []
+    combined = missing_units + upgrade_units
+    active_keys = {u.key for u in combined}
+
+    if read_only:
+        for u in combined:
+            unit_states[u.key] = _read_unit_state_readonly(ledger, u)
+        resolved = 0
+    else:
+        with ledger.batch():
+            for u in combined:
+                unit_states[u.key] = ledger.sync_unit(
+                    unit_key=u.key,
+                    service=u.service,
+                    kind=u.kind.value,
+                    title=u.title,
+                    target_id=u.target_id,
+                    is_daily=u.is_daily,
+                    missing_count=u.missing_count,
+                    now=now,
+                )
+            resolved = ledger.prune_resolved_units(ad.name, active_keys)
+    return missing_units, upgrade_units, resolved
+
+
+def _triage_adapter_queue(
+    ad: ArrAdapter,
+    queue: list[QueueRelease],
+    cfg: Config,
+    ledger: Ledger,
+    qbit_torrents: dict[str, TorrentHealth],
+    report: CycleReport,
+    active_target_keys: set[tuple[str, int]],
+    active_download_ids: set[str],
+    *,
+    apply: bool,
+    read_only: bool,
+    now: float,
+    path_exists_fn: Callable[[str], bool],
+) -> None:
+    """Evaluate stalled strikes and classify every queue release for one adapter."""
+    for rel in queue:
+        active_download_ids.add(rel.download_id)
+        th = qbit_torrents.get(rel.download_id.lower()) if rel.protocol == "torrent" else None
+        strikes = 0
+        if th is not None:
+            if is_qbit_stalled(th):
+                if apply and not read_only:
+                    strikes = ledger.record_stalled_strike(rel.download_id, now=now)
+                else:
+                    strikes = ledger.get_stalled_strikes(rel.download_id) + 1
+            elif apply and not read_only:
+                ledger.clear_stalled_strike(rel.download_id)
+
+        prior = ledger.target_triage_count(ad.name, rel.target_id, now=now)
+        decision = classify_release(
+            rel,
+            cfg,
+            now=now,
+            path_exists_fn=path_exists_fn,
+            manual_import_fn=ad.inspect_manual_import,
+            prior_target_retries=prior,
+            torrent_health=th,
+            stalled_strikes=strikes,
+        )
+        report.triage_decisions.append(decision)
+        if decision.kind in (TriageKind.ACTIVE_OK, TriageKind.HUMAN_REVIEW):
+            active_target_keys.add((rel.service, rel.target_id))
+
+
 def _sync_and_triage(
     cfg: Config,
     ledger: Ledger,
-    adapters: list[ArrAdapter],
+    adapters: Sequence[ArrAdapter],
     qbit_torrents: dict[str, TorrentHealth],
     report: CycleReport,
     *,
@@ -119,33 +218,15 @@ def _sync_and_triage(
     unit_states: dict[str, UnitState] = {}
     active_target_keys: set[tuple[str, int]] = set()
     active_download_ids: set[str] = set()
+    all_adapters_synced = True
 
     for ad in adapters:
         try:
-            missing_units = ad.list_missing_units()
-            upgrade_units = ad.list_cutoff_upgrade_units() if cfg.enable_cutoff_upgrades else []
-            combined = missing_units + upgrade_units
-            active_keys = {u.key for u in combined}
-
-            if read_only:
-                for u in combined:
-                    unit_states[u.key] = _read_unit_state_readonly(ledger, u)
-                resolved = 0
-            else:
-                with ledger.batch():
-                    for u in combined:
-                        unit_states[u.key] = ledger.sync_unit(
-                            unit_key=u.key,
-                            service=u.service,
-                            kind=u.kind.value,
-                            title=u.title,
-                            target_id=u.target_id,
-                            is_daily=u.is_daily,
-                            missing_count=u.missing_count,
-                            now=now,
-                        )
-                    resolved = ledger.prune_resolved_units(ad.name, active_keys)
-            all_units.extend(combined)
+            missing_units, upgrade_units, resolved = _sync_adapter_catalog(
+                ad, cfg, ledger, unit_states, read_only=read_only, now=now
+            )
+            all_units.extend(missing_units)
+            all_units.extend(upgrade_units)
 
             queue = ad.list_queue()
             report.catalog_summary[ad.name] = {
@@ -158,39 +239,28 @@ def _sync_and_triage(
                 "queue_rows": sum(r.episode_count for r in queue),
             }
 
-            for rel in queue:
-                active_download_ids.add(rel.download_id)
-                th = qbit_torrents.get(rel.download_id.lower()) if rel.protocol == "torrent" else None
-                strikes = 0
-                if th is not None:
-                    if is_qbit_stalled(th):
-                        if apply and not read_only:
-                            strikes = ledger.record_stalled_strike(rel.download_id, now=now)
-                        else:
-                            strikes = ledger.get_stalled_strikes(rel.download_id) + 1
-                    elif apply and not read_only:
-                        ledger.clear_stalled_strike(rel.download_id)
-
-                prior = ledger.target_triage_count(ad.name, rel.target_id, now=now)
-                decision = classify_release(
-                    rel,
+            with ledger.batch() if (apply and not read_only) else nullcontext():
+                _triage_adapter_queue(
+                    ad,
+                    queue,
                     cfg,
+                    ledger,
+                    qbit_torrents,
+                    report,
+                    active_target_keys,
+                    active_download_ids,
+                    apply=apply,
+                    read_only=read_only,
                     now=now,
                     path_exists_fn=path_exists_fn,
-                    manual_import_fn=ad.inspect_manual_import,
-                    prior_target_retries=prior,
-                    torrent_health=th,
-                    stalled_strikes=strikes,
                 )
-                report.triage_decisions.append(decision)
-                if decision.kind in (TriageKind.ACTIVE_OK, TriageKind.HUMAN_REVIEW):
-                    active_target_keys.add((rel.service, rel.target_id))
         except ArrClientError as exc:
+            all_adapters_synced = False
             msg = f"{ad.name} sync failed: {exc}"
             log.error(msg)
             report.errors.append(msg)
 
-    if apply and not read_only:
+    if apply and not read_only and all_adapters_synced:
         ledger.prune_stalled_strikes(active_download_ids)
     return all_units, unit_states, active_target_keys
 
@@ -210,69 +280,96 @@ def _execute_triage(
     """Execute bounded queue remediation actions and notify on malware/human review."""
     triage_taken = 0
     human_review_items: list[str] = []
+    units_by_target: dict[tuple[str, int], list[WorkUnit]] = defaultdict(list)
+    for u in all_units:
+        units_by_target[(u.service, u.target_id)].append(u)
 
-    for decision in report.triage_decisions:
-        if decision.kind == TriageKind.HUMAN_REVIEW:
-            human_review_items.append(f"[{decision.release.service}] {decision.release.title}: {decision.reason}")
-            continue
-        if not decision.is_actionable:
-            continue
-        if triage_taken >= cfg.max_triage_actions_per_cycle:
-            break
+    with ledger.batch() if (not apply and not read_only) else nullcontext():
+        for decision in report.triage_decisions:
+            if decision.kind == TriageKind.HUMAN_REVIEW:
+                human_review_items.append(
+                    f"[{decision.release.service}] {decision.release.title}: {decision.reason}"
+                )
+                continue
+            if not decision.is_actionable or triage_taken >= cfg.max_triage_actions_per_cycle:
+                continue
 
-        ad = adapter_by_name[decision.release.service]
-        rel = decision.release
-        action_label = decision.kind.value
-        if not apply:
-            report.triage_executed.append(
-                {"action": f"would_{action_label}", "service": rel.service, "title": rel.title, "reason": decision.reason}
-            )
-            if not read_only:
+            ad = adapter_by_name[decision.release.service]
+            rel = decision.release
+            action_label = decision.kind.value
+            if not apply:
+                report.triage_executed.append(
+                    {
+                        "action": f"would_{action_label}",
+                        "service": rel.service,
+                        "title": rel.title,
+                        "reason": decision.reason,
+                    }
+                )
+                if not read_only:
+                    ledger.record_triage(
+                        rel.service,
+                        rel.target_id,
+                        rel.download_id,
+                        rel.title,
+                        action_label,
+                        True,
+                        decision.reason,
+                        now=now,
+                    )
+                triage_taken += 1
+                continue
+
+            try:
+                if decision.kind == TriageKind.AUTO_MANUAL_IMPORT:
+                    ad.execute_manual_import(decision.manual_import_files)
+                else:
+                    ad.remove_queue_release(
+                        rel,
+                        remove_from_client=decision.remove_from_client,
+                        blocklist=decision.blocklist,
+                        skip_redownload=True,
+                    )
+                    ledger.clear_stalled_strike(rel.download_id)
+                if decision.trigger_research:
+                    for u in units_by_target.get((rel.service, rel.target_id), ()):
+                        if ledger.reset_unit_backoff(u.key):
+                            prev = unit_states.get(u.key)
+                            unit_states[u.key] = UnitState(
+                                unit_key=u.key,
+                                attempts=0,
+                                last_missing=prev.last_missing if prev else u.missing_count,
+                                last_searched_at=prev.last_searched_at if prev else 0.0,
+                                next_eligible_at=0.0,
+                            )
                 ledger.record_triage(
-                    rel.service, rel.target_id, rel.download_id, rel.title, action_label, True, decision.reason, now=now
-                )
-            triage_taken += 1
-            continue
-
-        try:
-            if decision.kind == TriageKind.AUTO_MANUAL_IMPORT:
-                ad.execute_manual_import(decision.manual_import_files)
-            else:
-                ad.remove_queue_release(
-                    rel,
-                    remove_from_client=decision.remove_from_client,
-                    blocklist=decision.blocklist,
-                    skip_redownload=True,
-                )
-                ledger.clear_stalled_strike(rel.download_id)
-            if decision.trigger_research:
-                for u in all_units:
-                    if u.service == rel.service and u.target_id == rel.target_id:
-                        ledger.reset_unit_backoff(u.key)
-                        st = ledger.get_unit_state(u.key)
-                        if st:
-                            unit_states[u.key] = st
-            ledger.record_triage(
-                rel.service, rel.target_id, rel.download_id, rel.title, action_label, False, decision.reason, now=now
-            )
-            report.triage_executed.append(
-                {"action": action_label, "service": rel.service, "title": rel.title, "reason": decision.reason}
-            )
-            triage_taken += 1
-            if decision.kind == TriageKind.MALWARE_TRAP:
-                send_alert(
-                    cfg,
-                    ledger,
-                    alert_key=f"malware:{rel.download_id}",
-                    title="keeparr: Blocked malware torrent",
-                    body=f"[{rel.service}] {rel.title}\n{decision.reason}",
-                    priority="high",
+                    rel.service,
+                    rel.target_id,
+                    rel.download_id,
+                    rel.title,
+                    action_label,
+                    False,
+                    decision.reason,
                     now=now,
                 )
-        except Exception as exc:
-            msg = f"triage {action_label} failed for {rel.title}: {exc}"
-            log.error(msg)
-            report.errors.append(msg)
+                report.triage_executed.append(
+                    {"action": action_label, "service": rel.service, "title": rel.title, "reason": decision.reason}
+                )
+                triage_taken += 1
+                if decision.kind == TriageKind.MALWARE_TRAP:
+                    send_alert(
+                        cfg,
+                        ledger,
+                        alert_key=f"malware:{rel.download_id}",
+                        title="keeparr: Blocked malware torrent",
+                        body=f"[{rel.service}] {rel.title}\n{decision.reason}",
+                        priority="high",
+                        now=now,
+                    )
+            except (ArrClientError, OSError) as exc:
+                msg = f"triage {action_label} failed for {rel.title}: {exc}"
+                log.error(msg)
+                report.errors.append(msg)
 
     if human_review_items and not read_only:
         send_alert(
@@ -300,28 +397,33 @@ def _execute_searches(
 ) -> None:
     """Dispatch planned searches (or audit shadow-mode proposals) and record backoff."""
     failing_tuple = tuple(sorted(failing_now))
-    for planned in plan:
-        u = planned.unit
-        ad = adapter_by_name[u.service]
-        if not apply:
-            if not read_only:
-                ledger.record_search(
-                    u.key,
-                    u.service,
-                    u.is_daily,
-                    cfg.backoff_hours,
-                    cfg.backoff_jitter_frac,
-                    True,
-                    planned.reason,
-                    is_upgrade=u.is_upgrade,
-                    failing_indexers=failing_tuple,
-                    now=now,
-                )
+    if not apply:
+        if not read_only:
+            with ledger.batch():
+                for planned in plan:
+                    u = planned.unit
+                    ledger.record_search(
+                        u.key,
+                        u.service,
+                        u.is_daily,
+                        cfg.backoff_hours,
+                        cfg.backoff_jitter_frac,
+                        True,
+                        planned.reason,
+                        is_upgrade=u.is_upgrade,
+                        failing_indexers=failing_tuple,
+                        now=now,
+                    )
+        for planned in plan:
+            u = planned.unit
             report.searches_executed.append(
                 {"action": "would_search", "key": u.key, "title": u.title, "tier": planned.tier.name}
             )
-            continue
+        return
 
+    for planned in plan:
+        u = planned.unit
+        ad = adapter_by_name[u.service]
         try:
             resp = ad.trigger_search(u)
             next_ts = ledger.record_search(
@@ -347,7 +449,7 @@ def _execute_searches(
                     "next_eligible_at": round(next_ts),
                 }
             )
-        except Exception as exc:
+        except (ArrClientError, OSError) as exc:
             msg = f"search failed for {u.key} ({u.title}): {exc}"
             log.error(msg)
             report.errors.append(msg)
@@ -357,11 +459,11 @@ def run_pass(
     cfg: Config,
     ledger: Ledger,
     *,
-    adapters: list[ArrAdapter],
-    prowlarr: ProwlarrClient | None = None,
-    sab: SabnzbdClient | None = None,
-    qbit: QbitClient | None = None,
-    jellyfin: JellyfinClient | None = None,
+    adapters: Sequence[ArrAdapter],
+    prowlarr: IndexerOracle | None = None,
+    sab: DownloadQueueOracle | None = None,
+    qbit: TorrentOracle | None = None,
+    jellyfin: WatchOracle | None = None,
     apply_override: bool | None = None,
     read_only: bool = False,
     now: float | None = None,

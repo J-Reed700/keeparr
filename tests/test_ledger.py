@@ -47,6 +47,25 @@ class LedgerTests(unittest.TestCase):
                 self.assertEqual(ledger.get_unit_state("sonarr:season:10:1").attempts, 1)
                 self.assertEqual(ledger.searches_in_window(86400.0, now=now), (1, 0, 0))
 
+                # Verify single-query category aggregation across regular, daily, and upgrade searches
+                ledger.record_search(
+                    "sonarr:season:11:1", "sonarr", True, (24,), 0.0, dry_run=False, detail="daily", now=now
+                )
+                ledger.record_search(
+                    "sonarr:upgrade:season:12:1",
+                    "sonarr",
+                    False,
+                    (24,),
+                    0.0,
+                    dry_run=False,
+                    detail="upgrade",
+                    is_upgrade=True,
+                    now=now,
+                )
+                self.assertEqual(ledger.searches_in_window(86400.0, now=now), (3, 1, 1))
+                self.assertEqual(ledger.record_stalled_strike("dl_hash", now=now), 1)
+                self.assertEqual(ledger.record_stalled_strike("dl_hash", now=now + 10), 2)
+
                 # Missing count drops (5 -> 2): progress detected -> backoff resets automatically!
                 st_prog = ledger.sync_unit(
                     "sonarr:season:10:1", "sonarr", "season", "Show S01", 10, False, 2, now=now + 60

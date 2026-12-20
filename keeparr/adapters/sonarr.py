@@ -4,18 +4,16 @@ from __future__ import annotations
 
 from collections import defaultdict
 import logging
+import time
 from typing import Any
 
 from keeparr.config import Config
-from keeparr.models import ManualImportCandidate, QueueRelease, UnitKind, WorkUnit
+from keeparr.models import ManualImportCandidate, UnitKind, WorkUnit
 
 from .base import (
     ArrClientError,
     BaseArrAdapter,
     HttpClient,
-    fetch_grouped_queue,
-    fetch_tag_map,
-    inspect_arr_manual_import,
     parse_iso_epoch,
 )
 
@@ -56,18 +54,19 @@ class SonarrAdapter(BaseArrAdapter):
 
     name = "sonarr"
     active_command_names = ACTIVE_COMMAND_NAMES
+    queue_target_id_field = "seriesId"
+    queue_include_unknown_param = "includeUnknownSeriesItems"
+    manual_import_id_param = "seriesId"
+    manual_import_entity_key = "series"
+    manual_import_require_episodes = True
 
     def __init__(self, cfg: Config, http: HttpClient | None = None) -> None:
-        self.cfg = cfg
-        self.http = http or HttpClient(
-            cfg.sonarr_url,
-            headers={"X-Api-Key": cfg.sonarr_api_key},
-            timeout=cfg.http_timeout_seconds,
-        )
+        super().__init__(cfg, base_url=cfg.sonarr_url, api_key=cfg.sonarr_api_key, http=http)
 
-    def list_missing_units(self) -> list[WorkUnit]:
+    def list_missing_units(self, *, now: float | None = None) -> list[WorkUnit]:
         """Build season-first WorkUnits (SeasonSearch for >=2 missing eps, EpisodeSearch for 1)."""
-        tag_map = fetch_tag_map(self.http)
+        now_ts = time.time() if now is None else now
+        tag_map = self._get_tag_map()
         series_list = self.http.get_json("/api/v3/series")
         units: list[WorkUnit] = []
         exclude = set(self.cfg.exclude_tags)
@@ -77,7 +76,7 @@ class SonarrAdapter(BaseArrAdapter):
                 continue
             sid = int(s["id"])
             title = str(s.get("title") or f"series-{sid}")
-            t_names = {tag_map[tid] for tid in (s.get("tags") or []) if tid in tag_map}
+            t_names = self._item_tags(s, tag_map)
             if t_names & exclude:
                 continue
 
@@ -124,6 +123,7 @@ class SonarrAdapter(BaseArrAdapter):
                         daily=daily,
                         added=added,
                         tags=tuple(sorted(t_names)),
+                        now=now_ts,
                     )
                 )
         return units
@@ -137,6 +137,7 @@ class SonarrAdapter(BaseArrAdapter):
         daily: bool,
         added: float,
         tags: tuple[str, ...],
+        now: float,
     ) -> list[WorkUnit]:
         try:
             eps = self.http.get_json("/api/v3/episode", params={"seriesId": sid})
@@ -145,12 +146,8 @@ class SonarrAdapter(BaseArrAdapter):
             eps = []
         by_season: dict[int, list[int]] = defaultdict(list)
         for ep in eps:
-            if (
-                ep.get("monitored")
-                and not ep.get("hasFile")
-                and ep.get("airDateUtc")
-                and parse_iso_epoch(ep.get("airDateUtc")) > 0
-            ):
+            air_ts = parse_iso_epoch(ep.get("airDateUtc"))
+            if ep.get("monitored") and not ep.get("hasFile") and 0 < air_ts <= now:
                 by_season[int(ep.get("seasonNumber") or 0)].append(int(ep["id"]))
 
         out: list[WorkUnit] = []
@@ -197,27 +194,24 @@ class SonarrAdapter(BaseArrAdapter):
         """Return bounded cutoff-unmet quality upgrade seasons (non-daily, monitored)."""
         if not self.cfg.enable_cutoff_upgrades:
             return []
-        try:
-            data = self.http.get_json(
-                "/api/v3/wanted/cutoff",
-                params={
-                    "page": 1,
-                    "pageSize": self.cfg.upgrade_cutoff_sample_limit,
-                    "monitored": "true",
-                    "includeSeries": "true",
-                    "sortKey": "airDateUtc",
-                    "sortDirection": "descending",
-                },
-            )
-        except ArrClientError as exc:
-            log.warning("sonarr cutoff upgrade lookup failed: %s", exc)
+        records = self._fetch_cutoff_records(
+            {
+                "page": 1,
+                "pageSize": self.cfg.upgrade_cutoff_sample_limit,
+                "monitored": "true",
+                "includeSeries": "true",
+                "sortKey": "airDateUtc",
+                "sortDirection": "descending",
+            }
+        )
+        if not records:
             return []
 
-        tag_map = fetch_tag_map(self.http)
+        tag_map = self._get_tag_map()
         exclude = set(self.cfg.exclude_tags)
         grouped: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
         series_meta: dict[int, dict[str, Any]] = {}
-        for rec in data.get("records") or []:
+        for rec in records:
             s = rec.get("series") or {}
             sid = int(rec.get("seriesId") or s.get("id") or 0)
             snum = int(rec.get("seasonNumber") or 0)
@@ -229,7 +223,7 @@ class SonarrAdapter(BaseArrAdapter):
         units: list[WorkUnit] = []
         for (sid, snum), eps in grouped.items():
             s = series_meta.get(sid) or {}
-            t_names = {tag_map[tid] for tid in (s.get("tags") or []) if tid in tag_map}
+            t_names = self._item_tags(s, tag_map)
             if t_names & exclude or is_daily_or_talk_show(s, self.cfg, t_names):
                 continue
             title = str(s.get("title") or f"series-{sid}")
@@ -252,23 +246,6 @@ class SonarrAdapter(BaseArrAdapter):
             )
         return units
 
-    def list_queue(self) -> list[QueueRelease]:
-        return fetch_grouped_queue(
-            self.http,
-            service=self.name,
-            target_id_field="seriesId",
-            include_unknown_param="includeUnknownSeriesItems",
-        )
-
-    def inspect_manual_import(self, release: QueueRelease) -> list[ManualImportCandidate]:
-        return inspect_arr_manual_import(
-            self.http,
-            release,
-            id_param="seriesId",
-            entity_key="series",
-            require_episodes=True,
-        )
-
     def trigger_search(self, unit: WorkUnit) -> dict[str, Any]:
         if unit.kind == UnitKind.EPISODE and unit.episode_ids:
             return self.http.post_json(
@@ -285,22 +262,9 @@ class SonarrAdapter(BaseArrAdapter):
             {"name": "SeriesSearch", "seriesId": unit.target_id},
         )
 
-    def execute_manual_import(self, files: tuple[ManualImportCandidate, ...]) -> dict[str, Any]:
-        payload_files = [
-            {
-                "path": f.path,
-                "seriesId": f.target_id,
-                "episodeIds": list(f.episode_ids),
-                "quality": f.quality,
-                "languages": f.languages,
-                "releaseGroup": f.release_group or "",
-                "downloadId": f.download_id,
-                "indexerFlags": f.indexer_flags,
-                **({"releaseType": f.release_type} if f.release_type else {}),
-            }
-            for f in files
-        ]
-        return self.http.post_json(
-            "/api/v3/command",
-            {"name": "ManualImport", "files": payload_files, "importMode": "auto"},
-        )
+    def _manual_import_file_payload(self, candidate: ManualImportCandidate) -> dict[str, Any]:
+        payload = super()._manual_import_file_payload(candidate)
+        payload["episodeIds"] = list(candidate.episode_ids)
+        if candidate.release_type:
+            payload["releaseType"] = candidate.release_type
+        return payload

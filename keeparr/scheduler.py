@@ -11,21 +11,15 @@ import time
 from keeparr import __version__
 from keeparr.config import Config
 from keeparr.heartbeat import write_heartbeat
+from keeparr.runtime import configure_logging
 from keeparr.server import start_http_server
 
 log = logging.getLogger("keeparr.scheduler")
 
 
-def _configure_logging(level_name: str) -> None:
-    logging.basicConfig(
-        level=getattr(logging, level_name.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-
-
 def main() -> int:
     cfg = Config.from_env()
-    _configure_logging(cfg.log_level)
+    configure_logging(cfg.log_level)
     stop = False
 
     def _handle_sig(signum: int, _frame: object) -> None:

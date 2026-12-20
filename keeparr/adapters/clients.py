@@ -3,19 +3,34 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Self
 
 import requests
 
 from keeparr.config import Config
-from keeparr.models import TorrentHealth, normalize_title
+from keeparr.models import TorrentHealth, normalize_title, scrub_secrets
 
-from .base import ArrClientError, HttpClient, scrub_secrets
+from .base import ArrClientError, HttpClient
 
 log = logging.getLogger("keeparr.adapters.clients")
 
 
-class ProwlarrClient:
+class _HttpOracleClient:
+    """Shared lifecycle management for HttpClient-backed read-only oracle clients."""
+
+    http: HttpClient
+
+    def close(self) -> None:
+        self.http.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+class ProwlarrClient(_HttpOracleClient):
     """Read-only Prowlarr indexer health oracle."""
 
     def __init__(self, cfg: Config, http: HttpClient | None = None) -> None:
@@ -24,15 +39,6 @@ class ProwlarrClient:
             headers={"X-Api-Key": cfg.prowlarr_api_key},
             timeout=cfg.http_timeout_seconds,
         )
-
-    def close(self) -> None:
-        self.http.close()
-
-    def __enter__(self) -> ProwlarrClient:
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        self.close()
 
     def indexer_summary(self) -> dict[str, Any]:
         indexers = self.http.get_json("/api/v1/indexer")
@@ -45,28 +51,19 @@ class ProwlarrClient:
         return {
             "enabled_count": len(enabled),
             "healthy_count": len(healthy),
-            "healthy_names": [ix.get("name") for ix in healthy],
-            "failing_names": [ix.get("name") for ix in failing],
+            "healthy_names": [str(ix.get("name") or f"indexer-{ix['id']}") for ix in healthy],
+            "failing_names": [str(ix.get("name") or f"indexer-{ix['id']}") for ix in failing],
             "healthy_usenet": sum(1 for ix in healthy if (ix.get("protocol") or "").lower() == "usenet"),
             "healthy_torrent": sum(1 for ix in healthy if (ix.get("protocol") or "").lower() == "torrent"),
         }
 
 
-class SabnzbdClient:
+class SabnzbdClient(_HttpOracleClient):
     """Read-only SABnzbd active queue oracle."""
 
     def __init__(self, cfg: Config, http: HttpClient | None = None) -> None:
         self.api_key = cfg.sabnzbd_api_key
         self.http = http or HttpClient(cfg.sabnzbd_url, timeout=cfg.http_timeout_seconds)
-
-    def close(self) -> None:
-        self.http.close()
-
-    def __enter__(self) -> SabnzbdClient:
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        self.close()
 
     def active_count(self) -> int:
         data = self.http.get_json(
@@ -92,7 +89,7 @@ class QbitClient:
     def close(self) -> None:
         self.session.close()
 
-    def __enter__(self) -> QbitClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_: Any) -> None:
@@ -107,6 +104,9 @@ class QbitClient:
             timeout=self.timeout,
         )
         resp.raise_for_status()
+        body = (getattr(resp, "text", "") or "").strip().lower()
+        if body and body != "ok.":
+            raise ArrClientError("qBittorrent authentication rejected")
         self._logged_in = True
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
@@ -120,7 +120,9 @@ class QbitClient:
                 resp = self.session.get(f"{self.base_url}{path}", params=params, timeout=self.timeout)
             resp.raise_for_status()
             return resp.json()
-        except Exception as exc:
+        except ArrClientError:
+            raise
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
             safe_msg = scrub_secrets(str(exc), extra_secrets)
             raise ArrClientError(f"qBittorrent query {path} failed: {safe_msg}") from exc
 
@@ -161,7 +163,7 @@ class QbitClient:
         return out
 
 
-class JellyfinClient:
+class JellyfinClient(_HttpOracleClient):
     """Read-only Jellyfin oracle for Continue Watching / Next Up watch-weighted prioritization."""
 
     def __init__(self, cfg: Config, http: HttpClient | None = None) -> None:
@@ -170,15 +172,6 @@ class JellyfinClient:
             headers={"Authorization": f'MediaBrowser Token="{cfg.jellyfin_token}"'},
             timeout=cfg.http_timeout_seconds,
         )
-
-    def close(self) -> None:
-        self.http.close()
-
-    def __enter__(self) -> JellyfinClient:
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        self.close()
 
     def active_watched_titles(self) -> set[str]:
         """Return normalized titles currently in Next Up or Resume across all Jellyfin users."""
@@ -190,12 +183,13 @@ class JellyfinClient:
             uid = user.get("Id")
             if not uid:
                 continue
-            for path in (
-                f"/Shows/NextUp?UserId={uid}&Limit=25",
-                f"/Users/{uid}/Items/Resume?Limit=25&Recursive=true",
-            ):
+            queries: tuple[tuple[str, dict[str, Any]], ...] = (
+                ("/Shows/NextUp", {"UserId": uid, "Limit": 25}),
+                (f"/Users/{uid}/Items/Resume", {"Limit": 25, "Recursive": "true"}),
+            )
+            for path, params in queries:
                 try:
-                    data = self.http.get_json(path)
+                    data = self.http.get_json(path, params=params)
                 except ArrClientError as exc:
                     log.debug("jellyfin watch query skipped for %s: %s", path, exc)
                     continue

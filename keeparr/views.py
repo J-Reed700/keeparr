@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import html
+import math
 from typing import Any
 
 from keeparr import __version__
@@ -23,6 +24,33 @@ def human_review_items(report: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _finite_float_or_none(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _format_hb_timestamp(raw_ts: Any) -> str:
+    if not raw_ts:
+        return "never"
+    val = _finite_float_or_none(raw_ts)
+    if val is None:
+        return "invalid"
+    try:
+        return datetime.fromtimestamp(val).strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return "invalid"
+
+
+def _prom_ts(raw_ts: Any) -> float | int:
+    val = _finite_float_or_none(raw_ts)
+    return 0 if val is None else val
+
+
 def render_dashboard(
     cfg: Config,
     report: dict[str, Any],
@@ -35,11 +63,7 @@ def render_dashboard(
         if cfg.apply
         else '<span class="badge warn">SHADOW (APPLY=0)</span>'
     )
-    ts_str = (
-        datetime.fromtimestamp(float(hb["ts"])).strftime("%Y-%m-%d %H:%M:%S")
-        if hb.get("ts")
-        else "never"
-    )
+    ts_str = _format_hb_timestamp(hb.get("ts"))
 
     guards_html = (
         "".join(
@@ -100,7 +124,7 @@ th,td{{padding:9px 12px;border-bottom:1px solid #334155;text-align:left}} th{{ba
 .muted{{color:#64748b}} a{{color:#7dd3fc;text-decoration:none}} code{{font-size:12px;color:#cbd5e1}}
 </style></head><body><div class="wrap">
 <h1>keeparr v{html.escape(__version__)} {mode_badge}</h1>
-<div class="muted">Last pass: {html.escape(ts_str)} ({hb.get("duration_s", "?")}s) &middot;
+<div class="muted">Last pass: {html.escape(ts_str)} ({html.escape(str(hb.get("duration_s", "?")))}s) &middot;
 <a href="/status">/status</a> &middot; <a href="/plan">/plan</a> &middot; <a href="/history">/history</a> &middot; <a href="/metrics">/metrics</a></div>
 <div class="cards">
   <div class="card"><div class="lbl">24h Searches</div><div class="val">{stats.get("live_searches_24h", 0)} / {cfg.max_searches_per_day}</div></div>
@@ -154,15 +178,28 @@ def render_prometheus_metrics(
         f"keeparr_cooling_down_units {stats.get('cooling_down_units', 0)}",
         "# HELP keeparr_last_pass_timestamp_seconds Unix epoch of last completed pass.",
         "# TYPE keeparr_last_pass_timestamp_seconds gauge",
-        f"keeparr_last_pass_timestamp_seconds {hb.get('ts', 0)}",
+        f"keeparr_last_pass_timestamp_seconds {_prom_ts(hb.get('ts'))}",
     ]
-    for svc, cat in (report.get("catalog_summary") or {}).items():
-        s = _prom_escape(str(svc))
-        lines.append(f'keeparr_missing_units{{service="{s}"}} {cat.get("missing_units", 0)}')
-        lines.append(f'keeparr_missing_items{{service="{s}"}} {cat.get("missing_items", 0)}')
-        lines.append(f'keeparr_upgrade_units{{service="{s}"}} {cat.get("upgrade_units", 0)}')
-        lines.append(f'keeparr_queue_releases{{service="{s}"}} {cat.get("queue_releases", 0)}')
-    for kind, count in (report.get("triage_counts") or {}).items():
-        k = _prom_escape(str(kind))
-        lines.append(f'keeparr_triage_releases{{kind="{k}"}} {count}')
+    catalog = report.get("catalog_summary") or {}
+    if catalog:
+        catalog_families: tuple[tuple[str, str, str], ...] = (
+            ("keeparr_missing_units", "Missing searchable units per *arr service.", "missing_units"),
+            ("keeparr_missing_items", "Missing items (episodes/movies) per *arr service.", "missing_items"),
+            ("keeparr_upgrade_units", "Cutoff-unmet upgrade units per *arr service.", "upgrade_units"),
+            ("keeparr_queue_releases", "Grouped queue releases per *arr service.", "queue_releases"),
+        )
+        for metric_name, help_text, field_key in catalog_families:
+            lines.append(f"# HELP {metric_name} {help_text}")
+            lines.append(f"# TYPE {metric_name} gauge")
+            for svc, cat in catalog.items():
+                s = _prom_escape(str(svc))
+                lines.append(f'{metric_name}{{service="{s}"}} {cat.get(field_key, 0)}')
+
+    triage_counts = report.get("triage_counts") or {}
+    if triage_counts:
+        lines.append("# HELP keeparr_triage_releases Queue releases grouped by triage verdict.")
+        lines.append("# TYPE keeparr_triage_releases gauge")
+        for kind, count in triage_counts.items():
+            k = _prom_escape(str(kind))
+            lines.append(f'keeparr_triage_releases{{kind="{k}"}} {count}')
     return "\n".join(lines) + "\n"

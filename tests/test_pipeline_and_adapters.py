@@ -5,14 +5,17 @@ import tempfile
 from typing import Any
 import unittest
 
-from keeparr.adapters.base import ArrClientError
-from keeparr.adapters.clients import QbitClient
+from keeparr.adapters.base import ArrClientError, path_inside
+from keeparr.adapters.clients import ProwlarrClient, QbitClient
 from keeparr.adapters.radarr import RadarrAdapter
 from keeparr.adapters.sonarr import SonarrAdapter
 from keeparr.config import Config
 from keeparr.ledger import Ledger
 from keeparr.models import GuardCheck, ManualImportCandidate, QueueRelease, TorrentHealth, TriageKind, UnitKind, WorkUnit
+from keeparr.notify import send_alert
 from keeparr.pipeline import run_pass
+from unittest.mock import patch
+import requests
 
 
 class _FakeAdapter:
@@ -185,7 +188,7 @@ class PipelineAndAdapterTests(unittest.TestCase):
                     cfg,
                     ledger,
                     adapters=[ad],
-                    qbit=stalled_qbit,  # type: ignore[arg-type]
+                    qbit=stalled_qbit,
                     now=now,
                     storage_guard_fn=ok_storage,
                 )
@@ -201,7 +204,7 @@ class PipelineAndAdapterTests(unittest.TestCase):
                     cfg,
                     ledger,
                     adapters=[ad],
-                    qbit=healthy_qbit,  # type: ignore[arg-type]
+                    qbit=healthy_qbit,
                     now=now + 60,
                     storage_guard_fn=ok_storage,
                 )
@@ -215,7 +218,7 @@ class PipelineAndAdapterTests(unittest.TestCase):
                     adapters=[_FakeAdapter("sonarr", [unit], [rel])],
                     qbit=_FakeQbitOracle(
                         {"deadbeef": TorrentHealth("deadbeef", "stalledDL", 0, 0, 0.1, ("ep01.mkv",))}
-                    ),  # type: ignore[arg-type]
+                    ),
                     read_only=True,
                     now=now + 120,
                     storage_guard_fn=ok_storage,
@@ -348,6 +351,180 @@ class PipelineAndAdapterTests(unittest.TestCase):
             self.assertNotIn("TokVal123", msg)
             self.assertIn("REDACTED", msg)
         self.assertTrue(fake_sess.closed)
+
+    def test_qbit_rejects_http_200_fails_login_and_prowlarr_handles_null_names(self) -> None:
+        class _Resp:
+            status_code = 200
+            text = "Fails."
+
+            def raise_for_status(self) -> None:
+                pass
+
+        class _AuthFailSession:
+            def post(self, *args: Any, **kwargs: Any) -> _Resp:
+                return _Resp()
+
+            def get(self, *args: Any, **kwargs: Any) -> Any:
+                raise AssertionError("get should not run after rejected login")
+
+            def close(self) -> None:
+                pass
+
+        cfg = Config(qbit_url="http://qbit:8080", qbit_user="admin", qbit_pass="wrong")
+        with QbitClient(cfg, session=_AuthFailSession()) as qbit:  # type: ignore[arg-type]
+            with self.assertRaises(ArrClientError) as ctx:
+                qbit.active_downloading_count()
+            self.assertIn("authentication rejected", str(ctx.exception))
+
+        class _ProwlarrHttp:
+            def get_json(self, path: str, params: dict | None = None) -> Any:
+                if path == "/api/v1/indexer":
+                    return [{"id": 7, "enable": True, "name": None, "protocol": "usenet"}]
+                return [{"indexerId": 7}]
+
+            def close(self) -> None:
+                pass
+
+        with ProwlarrClient(Config(), http=_ProwlarrHttp()) as pr:  # type: ignore[arg-type]
+            summary = pr.indexer_summary()
+            self.assertEqual(summary["failing_names"], ["indexer-7"])
+
+    def test_sonarr_caches_tag_map_and_ignores_future_unaired_episodes(self) -> None:
+        class _SonarrHttp:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def get_json(self, path: str, params: dict | None = None) -> Any:
+                self.calls.append(path)
+                if path == "/api/v3/tag":
+                    return [{"id": 1, "label": "drama"}]
+                if path == "/api/v3/series":
+                    return [
+                        {
+                            "id": 42,
+                            "title": "Airing Show",
+                            "monitored": True,
+                            "seriesType": "standard",
+                            "tags": [1],
+                            "seasons": [
+                                {"seasonNumber": 1, "monitored": True, "statistics": {"episodeCount": 5, "episodeFileCount": 4}}
+                            ],
+                        }
+                    ]
+                if path == "/api/v3/episode":
+                    return [
+                        {"id": 101, "seasonNumber": 1, "monitored": True, "hasFile": False, "airDateUtc": "2023-11-01T00:00:00Z"},
+                        {"id": 102, "seasonNumber": 1, "monitored": True, "hasFile": False, "airDateUtc": "2099-01-01T00:00:00Z"},
+                    ]
+                if path == "/api/v3/wanted/cutoff":
+                    return {"records": [{"seriesId": 42, "seasonNumber": 1, "series": {"id": 42, "title": "Airing Show", "tags": [1]}}]}
+                raise AssertionError(f"unexpected path: {path}")
+
+            def close(self) -> None:
+                pass
+
+        http = _SonarrHttp()
+        with SonarrAdapter(Config(enable_cutoff_upgrades=True), http=http) as ad:  # type: ignore[arg-type]
+            missing = ad.list_missing_units(now=1_700_000_000.0)
+            upgrades = ad.list_cutoff_upgrade_units()
+            self.assertEqual(len(missing), 1)
+            self.assertEqual(missing[0].kind, UnitKind.EPISODE)
+            self.assertEqual(missing[0].episode_ids, (101,))
+            self.assertEqual(len(upgrades), 1)
+            # Tag map fetched ONCE across both list_missing_units and list_cutoff_upgrade_units
+            self.assertEqual(http.calls.count("/api/v3/tag"), 1)
+        self.assertTrue(path_inside("/a/b", "/"))
+
+    def test_triage_still_alerts_human_review_after_action_cap_and_notify_scrubs_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            now = 1_700_000_000.0
+            r_fail = QueueRelease(
+                service="sonarr",
+                download_id="dl_fail",
+                queue_ids=(1,),
+                title="Fail.S01",
+                protocol="usenet",
+                status="failed",
+                tracked_status="error",
+                tracked_state="failedPending",
+                output_path="",
+                target_id=10,
+                messages=("Unpack failed",),
+                added_epoch=now - 5000,
+            )
+            r_review = QueueRelease(
+                service="sonarr",
+                download_id="dl_rev",
+                queue_ids=(2,),
+                title="Review.S01",
+                protocol="usenet",
+                status="completed",
+                tracked_status="warning",
+                tracked_state="importBlocked",
+                output_path="/downloads/rev",
+                target_id=20,
+                messages=("Automatic import is not possible.",),
+                added_epoch=now - 5000,
+            )
+            ad = _FakeAdapter("sonarr", [], [r_fail, r_review])
+            cfg = Config(
+                apply=True,
+                state_dir=str(tmp_path),
+                max_triage_actions_per_cycle=1,
+                require_healthy_indexer=False,
+                notify_webhook_url="https://ntfy.example/topic?token=TopSecret99",
+            )
+            ok_storage = lambda _: GuardCheck("storage", True, "ok")
+
+            alerts: list[str] = []
+            with Ledger(tmp_path / "keeparr.db") as ledger:
+                with patch("keeparr.pipeline.send_alert", side_effect=lambda *a, **kw: alerts.append(kw["alert_key"]) or True):
+                    rep = run_pass(
+                        cfg,
+                        ledger,
+                        adapters=[ad],
+                        now=now,
+                        path_exists_fn=lambda _: True,
+                        storage_guard_fn=ok_storage,
+                    )
+                self.assertEqual(len(rep.triage_executed), 1)
+                self.assertIn("human_review:1", alerts)
+
+                # Verify notify.send_alert scrubs webhook secrets from warning logs
+                with patch("keeparr.notify.requests.post", side_effect=requests.ConnectionError("failed url=https://ntfy.example/topic?token=TopSecret99")):
+                    with self.assertLogs("keeparr.notify", level="WARNING") as logs:
+                        sent = send_alert(cfg, ledger, alert_key="k1", title="t", body="b", now=now)
+                self.assertFalse(sent)
+                joined = "\n".join(logs.output)
+                self.assertNotIn("TopSecret99", joined)
+                self.assertIn("REDACTED", joined)
+
+    def test_partial_adapter_outage_does_not_wipe_stalled_strikes(self) -> None:
+        class _FailingAdapter(_FakeAdapter):
+            def list_missing_units(self) -> list[WorkUnit]:
+                raise ArrClientError("sonarr temporarily unreachable")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            now = 1_700_000_000.0
+            cfg = Config(apply=True, state_dir=str(tmp_path), require_healthy_indexer=False)
+            ok_storage = lambda _: GuardCheck("storage", True, "ok")
+
+            with Ledger(tmp_path / "keeparr.db") as ledger:
+                ledger.record_stalled_strike("sonarr_stalled_hash", now=now - 1800)
+                ledger.record_stalled_strike("sonarr_stalled_hash", now=now - 900)
+                self.assertEqual(ledger.get_stalled_strikes("sonarr_stalled_hash"), 2)
+
+                rep = run_pass(
+                    cfg,
+                    ledger,
+                    adapters=[_FailingAdapter("sonarr", []), _FakeAdapter("radarr", [])],
+                    now=now,
+                    storage_guard_fn=ok_storage,
+                )
+                self.assertTrue(rep.errors)
+                self.assertEqual(ledger.get_stalled_strikes("sonarr_stalled_hash"), 2)
 
 
 if __name__ == "__main__":

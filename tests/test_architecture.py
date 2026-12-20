@@ -40,9 +40,7 @@ LAYER_OF = {
 # Every same-layer dependency must be explicitly justified and acyclic.
 ALLOWED_SAME_LAYER_EDGES: frozenset[tuple[str, str]] = frozenset(
     {
-        # Layer 1: planner reads UnitState schema from ledger
-        ("keeparr.planner", "keeparr.ledger"),
-        # Layer 2: adapters package re-exports and shared base helpers; guards query read-only oracles
+        # Layer 2: adapters package re-exports and shared base helpers; guards depend only on base protocols
         ("keeparr.adapters", "keeparr.adapters.base"),
         ("keeparr.adapters", "keeparr.adapters.clients"),
         ("keeparr.adapters", "keeparr.adapters.sonarr"),
@@ -51,7 +49,6 @@ ALLOWED_SAME_LAYER_EDGES: frozenset[tuple[str, str]] = frozenset(
         ("keeparr.adapters.sonarr", "keeparr.adapters.base"),
         ("keeparr.adapters.radarr", "keeparr.adapters.base"),
         ("keeparr.guards", "keeparr.adapters.base"),
-        ("keeparr.guards", "keeparr.adapters.clients"),
         # Layer 3: runtime wires adapters + ledger into pipeline
         ("keeparr.runtime", "keeparr.pipeline"),
         # Layer 4: scheduler supervises HTTP server
@@ -254,6 +251,53 @@ class ArchitectureTests(unittest.TestCase):
         prom = render_prometheus_metrics(cfg, report, stats, hb)
         self.assertIn('keeparr_missing_units{service="sonarr\\"1"} 3', prom)
         self.assertIn("keeparr_live_searches_24h 5", prom)
+
+        # Verify Prometheus metric families are grouped contiguously (not interleaved across services)
+        multi_report = {
+            "guards_ok": True,
+            "catalog_summary": {
+                "sonarr": {"missing_units": 3, "missing_items": 7, "upgrade_units": 1, "queue_releases": 2},
+                "radarr": {"missing_units": 5, "missing_items": 5, "upgrade_units": 2, "queue_releases": 1},
+            },
+            "triage_counts": {"active_ok": 2, "human_review": 1},
+        }
+        multi_prom = render_prometheus_metrics(cfg, multi_report, stats, hb)
+        self.assertIn("# TYPE keeparr_missing_units gauge", multi_prom)
+        self.assertIn("# TYPE keeparr_triage_releases gauge", multi_prom)
+        metric_order = [
+            line.split("{", 1)[0].split(" ", 1)[0]
+            for line in multi_prom.splitlines()
+            if line and not line.startswith("#")
+        ]
+        # Each metric name must appear in a single contiguous block
+        seen: set[str] = set()
+        prev_name = ""
+        for name in metric_order:
+            if name != prev_name:
+                self.assertNotIn(name, seen, f"Interleaved Prometheus metric family: {name}")
+                seen.add(name)
+                prev_name = name
+
+        # Malformed/non-finite heartbeat fields must not crash dashboard, Prometheus, or bypass health checks
+        bad_hb = {"ts": "not-a-timestamp", "duration_s": "<script>", "consecutive_failures": "oops"}
+        bad_html = render_dashboard(cfg, report, stats, bad_hb)
+        self.assertIn("invalid", bad_html)
+        self.assertIn("&lt;script&gt;", bad_html)
+        self.assertNotIn("<script>", bad_html)
+        bad_prom = render_prometheus_metrics(cfg, report, stats, bad_hb)
+        self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", bad_prom)
+        nan_prom = render_prometheus_metrics(cfg, report, stats, {"ts": "nan"})
+        self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", nan_prom)
+        with tempfile.TemporaryDirectory() as td:
+            write_heartbeat(td, bad_hb)
+            bad_status = evaluate_health(Config(state_dir=td), now=1_700_000_000.0)
+            self.assertFalse(bad_status.ok)
+            self.assertIn("malformed", bad_status.reason)
+
+            write_heartbeat(td, {"ts": "nan", "consecutive_failures": 0})
+            nan_status = evaluate_health(Config(state_dir=td), now=1_700_000_000.0)
+            self.assertFalse(nan_status.ok)
+            self.assertIn("malformed", nan_status.reason)
 
     def test_server_initializes_schema_once_and_sets_handler_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as td:

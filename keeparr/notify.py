@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 
 import requests
 
 from keeparr.config import Config
 from keeparr.ledger import Ledger
+from keeparr.models import scrub_secrets
 
 log = logging.getLogger("keeparr.notify")
 
@@ -44,6 +46,6 @@ def send_alert(
         ledger.mark_notified(alert_key, now=now)
         ledger.record_audit("notify", "keeparr", alert_key, "alert_sent", False, title, now=now)
         return True
-    except Exception as exc:
-        log.warning("notify failed for %s: %s", alert_key, exc)
+    except (requests.RequestException, OSError, sqlite3.Error) as exc:
+        log.warning("notify failed for %s: %s", alert_key, scrub_secrets(str(exc)))
         return False

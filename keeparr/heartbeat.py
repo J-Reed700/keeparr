@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -33,10 +34,14 @@ def write_heartbeat(state_dir: str, payload: dict[str, Any]) -> None:
     """Atomically write heartbeat.json using temp-file + os.replace."""
     base = Path(state_dir)
     base.mkdir(parents=True, exist_ok=True)
-    tmp = base / f"{HEARTBEAT_FILENAME}.tmp"
+    tmp = base / f"{HEARTBEAT_FILENAME}.{os.getpid()}.tmp"
     dst = base / HEARTBEAT_FILENAME
-    tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    os.replace(tmp, dst)
+    try:
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def read_heartbeat(state_dir: str) -> dict[str, Any]:
@@ -64,8 +69,25 @@ def evaluate_health(cfg: Config, *, now: float | None = None) -> HealthStatus:
             stale_limit_seconds=stale_limit,
         )
 
-    age = max(0.0, now - float(hb.get("ts") or 0))
-    failures = int(hb.get("consecutive_failures") or 0)
+    raw_ts = hb.get("ts")
+    raw_failures = hb.get("consecutive_failures")
+    try:
+        if isinstance(raw_ts, bool) or isinstance(raw_failures, bool):
+            raise ValueError("boolean heartbeat field")
+        ts_val = float(raw_ts or 0)
+        failures = int(raw_failures or 0)
+        if not math.isfinite(ts_val):
+            raise ValueError("non-finite heartbeat timestamp")
+    except (TypeError, ValueError):
+        return HealthStatus(
+            ok=False,
+            reason="malformed heartbeat.json fields",
+            heartbeat=hb,
+            age_seconds=None,
+            stale_limit_seconds=stale_limit,
+        )
+
+    age = max(0.0, now - ts_val)
     if age > stale_limit:
         return HealthStatus(
             ok=False,

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -14,6 +13,7 @@ import time
 from typing import Any
 
 from keeparr.config import Config
+from keeparr.models import UnitState
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS work_units (
     last_seen_at      REAL NOT NULL,
     failing_at_search TEXT NOT NULL DEFAULT ''
 );
+
+CREATE INDEX IF NOT EXISTS idx_work_units_service ON work_units(service);
 
 CREATE TABLE IF NOT EXISTS queue_triage (
     triage_key        TEXT PRIMARY KEY,
@@ -78,15 +80,6 @@ CREATE TABLE IF NOT EXISTS meta (
     value             TEXT NOT NULL
 );
 """
-
-
-@dataclass(frozen=True)
-class UnitState:
-    unit_key: str
-    attempts: int
-    last_missing: int
-    last_searched_at: float
-    next_eligible_at: float
 
 
 def compute_backoff_seconds(
@@ -147,6 +140,9 @@ class Ledger:
             self._conn.execute("ALTER TABLE queue_triage ADD COLUMN created_at REAL NOT NULL DEFAULT 0")
             self._conn.execute("UPDATE queue_triage SET created_at = last_action_at WHERE created_at = 0")
 
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_work_units_service ON work_units(service)"
+        )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_queue_triage_target ON queue_triage(service, target_id, created_at)"
         )
@@ -212,16 +208,18 @@ class Ledger:
         attempts = int(row["attempts"])
         last_missing = int(row["last_missing"])
         next_eligible = float(row["next_eligible_at"])
-        if attempts > 0 and missing_count < last_missing:
+        progress_reset = attempts > 0 and missing_count < last_missing
+        if progress_reset:
             attempts = 0
             next_eligible = 0.0
 
         self._conn.execute(
             """UPDATE work_units
                SET title = ?, is_daily = ?, last_missing = ?, attempts = ?,
-                   next_eligible_at = ?, last_seen_at = ?
+                   next_eligible_at = ?, last_seen_at = ?,
+                   failing_at_search = CASE WHEN ? THEN '' ELSE failing_at_search END
                WHERE unit_key = ?""",
-            (title, int(is_daily), missing_count, attempts, next_eligible, now, unit_key),
+            (title, int(is_daily), missing_count, attempts, next_eligible, now, int(progress_reset), unit_key),
         )
         self._maybe_commit()
         return UnitState(
@@ -345,16 +343,17 @@ class Ledger:
 
     def record_stalled_strike(self, download_id: str, now: float | None = None) -> int:
         now = time.time() if now is None else now
-        self._conn.execute(
+        row = self._conn.execute(
             """INSERT INTO stalled_strikes (download_id, strikes, last_seen_at)
                VALUES (?, 1, ?)
                ON CONFLICT(download_id) DO UPDATE SET
                    strikes = strikes + 1,
-                   last_seen_at = excluded.last_seen_at""",
+                   last_seen_at = excluded.last_seen_at
+               RETURNING strikes""",
             (download_id, now),
-        )
+        ).fetchone()
         self._maybe_commit()
-        return self.get_stalled_strikes(download_id)
+        return int(row["strikes"]) if row else 1
 
     def clear_stalled_strike(self, download_id: str) -> None:
         self._conn.execute("DELETE FROM stalled_strikes WHERE download_id = ?", (download_id,))
@@ -375,19 +374,20 @@ class Ledger:
         """Return (total_live_searches, daily_show_searches, upgrade_searches) in trailing window."""
         now = time.time() if now is None else now
         since = now - window_seconds
-        total = self._conn.execute(
-            "SELECT COUNT(*) FROM audit_log WHERE dry_run = 0 AND category IN ('search', 'search_daily', 'search_upgrade') AND ts >= ?",
+        rows = self._conn.execute(
+            """SELECT category, COUNT(*) AS cnt
+               FROM audit_log
+               WHERE dry_run = 0
+                 AND category IN ('search', 'search_daily', 'search_upgrade')
+                 AND ts >= ?
+               GROUP BY category""",
             (since,),
-        ).fetchone()[0]
-        daily = self._conn.execute(
-            "SELECT COUNT(*) FROM audit_log WHERE dry_run = 0 AND category = 'search_daily' AND ts >= ?",
-            (since,),
-        ).fetchone()[0]
-        upgrades = self._conn.execute(
-            "SELECT COUNT(*) FROM audit_log WHERE dry_run = 0 AND category = 'search_upgrade' AND ts >= ?",
-            (since,),
-        ).fetchone()[0]
-        return int(total), int(daily), int(upgrades)
+        ).fetchall()
+        counts = {str(r["category"]): int(r["cnt"]) for r in rows}
+        daily = counts.get("search_daily", 0)
+        upgrades = counts.get("search_upgrade", 0)
+        total = counts.get("search", 0) + daily + upgrades
+        return total, daily, upgrades
 
     # ---- Queue triage retry tracking ----
 
@@ -524,13 +524,15 @@ class Ledger:
     def summary_stats(self, now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
         total_24h, daily_24h, upgrade_24h = self.searches_in_window(86400.0, now=now)
-        tracked = self._conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0]
-        cooling = self._conn.execute(
-            "SELECT COUNT(*) FROM work_units WHERE next_eligible_at > ?", (now,)
-        ).fetchone()[0]
+        row = self._conn.execute(
+            """SELECT COUNT(*) AS tracked,
+                      COALESCE(SUM(CASE WHEN next_eligible_at > ? THEN 1 ELSE 0 END), 0) AS cooling
+               FROM work_units""",
+            (now,),
+        ).fetchone()
         return {
-            "tracked_units": int(tracked),
-            "cooling_down_units": int(cooling),
+            "tracked_units": int(row["tracked"]),
+            "cooling_down_units": int(row["cooling"]),
             "live_searches_24h": total_24h,
             "daily_show_searches_24h": daily_24h,
             "upgrade_searches_24h": upgrade_24h,
