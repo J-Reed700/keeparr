@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import ast
+import http.client
+import json
 from pathlib import Path
 import tempfile
+import threading
 from typing import Any
 import unittest
 from unittest.mock import patch
@@ -12,8 +15,8 @@ from unittest.mock import patch
 from keeparr.config import Config
 from keeparr.heartbeat import evaluate_health, write_heartbeat
 from keeparr.ledger import Ledger
-from keeparr.server import make_handler
-from keeparr.views import human_review_items, render_dashboard, render_prometheus_metrics
+from keeparr.server import _KeeparrHTTPServer, make_handler
+from keeparr.views import _format_hb_timestamp, human_review_items, render_dashboard, render_prometheus_metrics
 
 LAYER_OF = {
     "keeparr": 0,
@@ -229,6 +232,51 @@ class ArchitectureTests(unittest.TestCase):
         self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", render_prometheus_metrics(Config(), {}, {}, huge))
         self.assertIn("invalid", render_dashboard(Config(), {}, {}, huge))
 
+    def test_heartbeat_and_views_reject_falsy_non_numeric_and_boolean_values(self) -> None:
+        now = 1_700_000_000.0
+        bad_values: tuple[Any, ...] = ("", [], {}, True, False)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(state_dir=td)
+            for bad in bad_values:
+                for field, hb in (
+                    ("ts", {"ts": bad, "consecutive_failures": 0}),
+                    ("consecutive_failures", {"ts": now, "consecutive_failures": bad}),
+                ):
+                    with self.subTest(field=field, value=repr(bad)):
+                        write_heartbeat(td, hb)
+                        status = evaluate_health(cfg, now=now)
+                        self.assertFalse(status.ok)
+                        self.assertIn("malformed", status.reason)
+
+            # None still defaults to 0 (valid default for consecutive_failures; stale for missing ts)
+            write_heartbeat(td, {"ts": now, "consecutive_failures": None})
+            self.assertTrue(evaluate_health(cfg, now=now).ok)
+
+            write_heartbeat(td, {"ts": None, "consecutive_failures": 0})
+            null_ts_status = evaluate_health(cfg, now=now)
+            self.assertFalse(null_ts_status.ok)
+            self.assertIn("stale", null_ts_status.reason)
+
+        for ok_never in (None, 0, 0.0, "0", "0.0"):
+            with self.subTest(never_value=repr(ok_never)):
+                self.assertEqual(_format_hb_timestamp(ok_never), "never")
+                self.assertIn("Last pass: never", render_dashboard(Config(), {}, {}, {"ts": ok_never}))
+
+        for bad in bad_values:
+            with self.subTest(invalid_ts=repr(bad)):
+                self.assertEqual(_format_hb_timestamp(bad), "invalid")
+                dash = render_dashboard(Config(), {}, {}, {"ts": bad})
+                self.assertIn("Last pass: invalid", dash)
+                self.assertNotIn("Last pass: never", dash)
+                prom = render_prometheus_metrics(Config(), {}, {}, {"ts": bad})
+                self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", prom)
+
+        with self.subTest(invalid_ts="-1"):
+            self.assertEqual(_format_hb_timestamp(-1), "invalid")
+            dash = render_dashboard(Config(), {}, {}, {"ts": -1})
+            self.assertIn("Last pass: invalid", dash)
+            self.assertNotIn("Last pass: never", dash)
+
     def test_views_render_clean_html_and_escaped_prometheus(self) -> None:
         cfg = Config(apply=False)
         report = {
@@ -345,6 +393,43 @@ class ArchitectureTests(unittest.TestCase):
                 with Ledger(Path(td) / "keeparr.db", initialize=False, read_only=True) as ro:
                     ro.summary_stats()
                 self.assertEqual(mock_mig.call_count, 1)
+
+    def test_server_unknown_path_returns_404_without_opening_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(state_dir=td)
+            srv = _KeeparrHTTPServer(("127.0.0.1", 0), make_handler(cfg))
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with patch("keeparr.server.build_ledger", side_effect=AssertionError("must not open ledger")) as mocked:
+                    for path in ("/unknown", "/does-not-exist?foo=bar"):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        try:
+                            conn.request("GET", path)
+                            resp = conn.getresponse()
+                            body = json.loads(resp.read().decode("utf-8"))
+                        finally:
+                            conn.close()
+                        self.assertEqual(resp.status, 404, path)
+                        self.assertEqual(body, {"error": "not found"}, path)
+                    self.assertEqual(mocked.call_count, 0)
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", "/metrics")
+                    resp = conn.getresponse()
+                    metrics_body = resp.read().decode("utf-8")
+                    content_type = resp.getheader("Content-Type")
+                finally:
+                    conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(content_type, "text/plain; version=0.0.4; charset=utf-8")
+                self.assertIn("keeparr_apply_mode ", metrics_body)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=5)
 
 
 if __name__ == "__main__":

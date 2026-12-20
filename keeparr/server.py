@@ -110,12 +110,14 @@ def make_handler(cfg: Config) -> type[BaseHTTPRequestHandler]:
                             "last_report": report,
                         },
                     )
-                else:
+                elif path == "/metrics":
                     self._send(
                         200,
                         render_prometheus_metrics(cfg, report, stats, hb).encode("utf-8"),
                         "text/plain; version=0.0.4; charset=utf-8",
                     )
+                else:
+                    self._send_json(404, {"error": "not found"})
 
     return Handler
 

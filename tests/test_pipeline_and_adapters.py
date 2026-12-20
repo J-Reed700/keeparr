@@ -740,7 +740,11 @@ class ReviewRegressionTests(unittest.TestCase):
                 self.assertEqual(len(ad.searched), 2)
                 self.assertEqual(len(rep.errors), 1)
                 self.assertIn("triggered", rep.errors[0])
-                self.assertEqual(len(rep.searches_executed), 1)
+                self.assertEqual(len(rep.searches_executed), 2)
+                self.assertEqual([s["action"] for s in rep.searches_executed], ["searched", "searched"])
+                self.assertIn(rep.searches_executed[0]["key"], rep.errors[0])
+                self.assertIsNone(rep.searches_executed[0]["next_eligible_at"])
+                self.assertIsInstance(rep.searches_executed[1]["next_eligible_at"], int)
                 self.assertIsNotNone(ledger.load_json("last_report"))
 
     def test_http_and_qbit_clients_wrap_every_failure_in_arr_client_error(self) -> None:
@@ -1033,6 +1037,158 @@ class ReviewRegressionTests(unittest.TestCase):
                 )
                 self.assertEqual(concurrent, ["ok"])
                 self.assertEqual(ledger.get_stalled_strikes("aa"), 1)
+
+    def test_send_alert_post_delivery_bookkeeping_failure_reports_delivered_and_returns_true(self) -> None:
+        class _OkResp:
+            def raise_for_status(self) -> None:
+                pass
+
+        for failing_method in ("mark_notified", "record_audit"):
+            with self.subTest(failing_method=failing_method), tempfile.TemporaryDirectory() as td:
+                cfg = Config(state_dir=td, notify_webhook_url="https://ntfy.example/s3cret-topic")
+                errors: list[str] = []
+                with Ledger(Path(td) / "keeparr.db") as ledger:
+                    with (
+                        patch("keeparr.notify.requests.post", return_value=_OkResp()),
+                        patch.object(
+                            ledger,
+                            failing_method,
+                            side_effect=sqlite3.OperationalError("database is locked for /s3cret-topic"),
+                        ),
+                        self.assertLogs("keeparr.notify", level="WARNING") as logs,
+                    ):
+                        sent = send_alert(
+                            cfg,
+                            ledger,
+                            alert_key="k_post",
+                            title="Alert title",
+                            body="Alert body",
+                            now=_NOW,
+                            errors=errors,
+                        )
+                self.assertTrue(sent)
+                self.assertEqual(
+                    errors,
+                    ["alert k_post delivered but ledger bookkeeping failed: database is locked for REDACTED"],
+                )
+                joined = "\n".join(logs.output)
+                self.assertIn("delivered", joined)
+                self.assertIn("bookkeeping failed", joined)
+                self.assertNotIn("could not be sent", joined)
+                self.assertNotIn("s3cret-topic", joined)
+
+    def test_pipeline_alert_errors_wiring_preserves_webhook_outage_isolation(self) -> None:
+        class _OkResp:
+            def raise_for_status(self) -> None:
+                pass
+
+        review_rel = QueueRelease(
+            service="sonarr",
+            download_id="dl_rev",
+            queue_ids=(1,),
+            title="Review.S01",
+            protocol="usenet",
+            status="completed",
+            tracked_status="warning",
+            tracked_state="importBlocked",
+            output_path="/downloads/rev",
+            target_id=20,
+            messages=("Automatic import is not possible.",),
+            added_epoch=_NOW - 5000,
+        )
+        scenarios: list[tuple[str, list[QueueRelease], Any, Any, str]] = [
+            ("indexer_outage", [], _Prowlarr(["A"], ["B"]), _ok_storage, "indexer_failing:B"),
+            ("human_review", [review_rel], None, _ok_storage, "human_review:1"),
+            (
+                "storage_guard",
+                [],
+                None,
+                lambda _c: GuardCheck("storage", False, "low disk"),
+                "guard_storage_failed",
+            ),
+        ]
+        for name, queue, prowlarr, storage_fn, expected_key in scenarios:
+            with self.subTest(scenario=name, mode="webhook_outage"), tempfile.TemporaryDirectory() as td:
+                cfg = Config(
+                    apply=True,
+                    state_dir=td,
+                    require_healthy_indexer=prowlarr is not None,
+                    notify_webhook_url="https://ntfy.example/s3cret-topic",
+                )
+                with Ledger(Path(td) / "keeparr.db") as ledger:
+                    with (
+                        patch("keeparr.notify.requests.post", side_effect=requests.ConnectionError("down")),
+                        self.assertLogs("keeparr.notify", level="WARNING"),
+                    ):
+                        rep = run_pass(
+                            cfg,
+                            ledger,
+                            adapters=[_FakeAdapter("sonarr", [], queue)],
+                            prowlarr=prowlarr,
+                            now=_NOW,
+                            path_exists_fn=lambda _p: True,
+                            storage_guard_fn=storage_fn,
+                        )
+                self.assertEqual(rep.errors, [])
+
+            with self.subTest(scenario=name, mode="bookkeeping_error"), tempfile.TemporaryDirectory() as td:
+                cfg = Config(
+                    apply=True,
+                    state_dir=td,
+                    require_healthy_indexer=prowlarr is not None,
+                    notify_webhook_url="https://ntfy.example/s3cret-topic",
+                )
+                with Ledger(Path(td) / "keeparr.db") as ledger:
+                    with (
+                        patch("keeparr.notify.requests.post", return_value=_OkResp()),
+                        patch.object(
+                            ledger,
+                            "mark_notified",
+                            side_effect=sqlite3.OperationalError("database is locked"),
+                        ),
+                        self.assertLogs("keeparr.notify", level="WARNING"),
+                    ):
+                        rep = run_pass(
+                            cfg,
+                            ledger,
+                            adapters=[_FakeAdapter("sonarr", [], queue)],
+                            prowlarr=prowlarr,
+                            now=_NOW,
+                            path_exists_fn=lambda _p: True,
+                            storage_guard_fn=storage_fn,
+                        )
+                self.assertEqual(
+                    rep.errors,
+                    [f"alert {expected_key} delivered but ledger bookkeeping failed: database is locked"],
+                )
+
+    def test_radarr_skips_movies_with_missing_or_zero_id(self) -> None:
+        movies = [
+            {"title": "Missing ID", "monitored": True, "hasFile": False, "isAvailable": True},
+            {"id": None, "title": "Null ID", "monitored": True, "hasFile": False, "isAvailable": True},
+            {"id": 0, "title": "Zero ID", "monitored": True, "hasFile": False, "isAvailable": True},
+            {"id": -3, "title": "Negative ID", "monitored": True, "hasFile": False, "isAvailable": True},
+            {"id": 42, "title": "Valid Movie", "year": 2024, "monitored": True, "hasFile": False, "isAvailable": True},
+        ]
+
+        class _RadarrHttp:
+            def get_json(self, path: str, params: dict | None = None) -> Any:
+                if path == "/api/v3/tag":
+                    return []
+                if path == "/api/v3/movie":
+                    return movies
+                if path == "/api/v3/wanted/cutoff":
+                    return {"records": movies}
+                raise AssertionError(f"unexpected path: {path}")
+
+            def close(self) -> None:
+                pass
+
+        with RadarrAdapter(Config(enable_cutoff_upgrades=True), http=_RadarrHttp()) as rad:  # type: ignore[arg-type]
+            missing = rad.list_missing_units()
+            upgrades = rad.list_cutoff_upgrade_units()
+        self.assertEqual([u.key for u in missing], ["radarr:movie:42"])
+        self.assertEqual([u.key for u in upgrades], ["radarr:upgrade:movie:42"])
 
 
 if __name__ == "__main__":

@@ -76,8 +76,8 @@ def evaluate_health(cfg: Config, *, now: float | None = None) -> HealthStatus:
     try:
         if isinstance(raw_ts, bool) or isinstance(raw_failures, bool):
             raise ValueError("boolean heartbeat field")
-        ts_val = float(raw_ts or 0)
-        failures = int(raw_failures or 0)
+        ts_val = float(0 if raw_ts is None else raw_ts)
+        failures = int(0 if raw_failures is None else raw_failures)
         if not math.isfinite(ts_val) or ts_val < 0:
             raise ValueError("heartbeat timestamp out of range")
         if not 0 <= failures <= _MAX_FAILURES_FIELD:

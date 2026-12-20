@@ -35,11 +35,13 @@ def _finite_float_or_none(raw: Any) -> float | None:
 
 
 def _format_hb_timestamp(raw_ts: Any) -> str:
-    if not raw_ts:
+    if raw_ts is None:
         return "never"
     val = _finite_float_or_none(raw_ts)
-    if val is None:
+    if val is None or val < 0:
         return "invalid"
+    if val == 0:
+        return "never"
     try:
         return datetime.fromtimestamp(val).strftime("%Y-%m-%d %H:%M:%S")
     except (OSError, OverflowError, ValueError):

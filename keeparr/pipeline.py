@@ -98,6 +98,7 @@ def _handle_indexer_recovery(
             body=f"Failing indexers: {', '.join(sorted(failing_now))} ({g_idx.detail})",
             priority="low",
             now=now,
+            errors=report.errors,
         )
     return failing_now
 
@@ -435,6 +436,7 @@ def _execute_triage(
             body="\n".join(human_review_items[:10]),
             priority="default",
             now=now,
+            errors=report.errors,
         )
 
 
@@ -486,6 +488,8 @@ def _execute_searches(
             log.error(msg)
             report.errors.append(msg)
             continue
+        cmd_id = resp.get("id") if isinstance(resp, dict) else None
+        next_ts: float | None = None
         try:
             next_ts = ledger.record_search(
                 u.key,
@@ -494,26 +498,26 @@ def _execute_searches(
                 cfg.backoff_hours,
                 cfg.backoff_jitter_frac,
                 False,
-                f"cmd_id={resp.get('id')} {planned.reason}",
+                f"cmd_id={cmd_id} {planned.reason}",
                 is_upgrade=u.is_upgrade,
                 failing_indexers=failing_tuple,
                 now=now,
-            )
-            report.searches_executed.append(
-                {
-                    "action": "searched",
-                    "key": u.key,
-                    "title": u.title,
-                    "tier": planned.tier.name,
-                    "watched_boost": planned.watched_boost,
-                    "command_id": resp.get("id"),
-                    "next_eligible_at": round(next_ts),
-                }
             )
         except Exception as exc:  # noqa: BLE001 - surface loudly, keep dispatching remaining searches
             msg = f"search was triggered for {u.key} ({u.title}) but recording it failed: {exc}"
             log.error(msg)
             report.errors.append(msg)
+        report.searches_executed.append(
+            {
+                "action": "searched",
+                "key": u.key,
+                "title": u.title,
+                "tier": planned.tier.name,
+                "watched_boost": planned.watched_boost,
+                "command_id": cmd_id,
+                "next_eligible_at": round(next_ts) if next_ts is not None else None,
+            }
+        )
 
 
 def run_pass(
@@ -602,6 +606,7 @@ def run_pass(
                     body=g_storage.detail,
                     priority="high",
                     now=now,
+                    errors=report.errors,
                 )
     else:
         # 6. Execute Planned Searches
