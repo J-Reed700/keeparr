@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 import tempfile
+from typing import Any
 import unittest
 from unittest.mock import patch
 
@@ -193,6 +194,40 @@ class ArchitectureTests(unittest.TestCase):
             failing = evaluate_health(cfg, now=1_000_010.0)
             self.assertFalse(failing.ok)
             self.assertIn("consecutive failures", failing.reason)
+
+    def test_heartbeat_rejects_non_finite_out_of_range_and_future_values(self) -> None:
+        now = 1_700_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(state_dir=td)
+            malformed: list[dict[str, Any]] = [
+                {"ts": now, "consecutive_failures": float("inf")},
+                {"ts": now, "consecutive_failures": float("nan")},
+                {"ts": now, "consecutive_failures": 10**30},
+                {"ts": now, "consecutive_failures": -3},
+                {"ts": 10**400, "consecutive_failures": 0},
+                {"ts": float("-inf"), "consecutive_failures": 0},
+                {"ts": -5, "consecutive_failures": 0},
+            ]
+            for hb in malformed:
+                write_heartbeat(td, hb)
+                status = evaluate_health(cfg, now=now)  # must not raise
+                self.assertFalse(status.ok, hb)
+                self.assertIn("malformed", status.reason, hb)
+
+            for ahead in (3600.0, 1e18):
+                write_heartbeat(td, {"ts": now + ahead, "consecutive_failures": 0})
+                future = evaluate_health(cfg, now=now)
+                self.assertFalse(future.ok, ahead)
+                self.assertIn("future", future.reason)
+
+            # Small clock skew between scheduler and health checker is tolerated
+            write_heartbeat(td, {"ts": now + 60, "consecutive_failures": 0})
+            self.assertTrue(evaluate_health(cfg, now=now).ok)
+
+        # Dashboard/Prometheus rendering must not crash on an unrepresentable timestamp either
+        huge = {"ts": 10**400}
+        self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", render_prometheus_metrics(Config(), {}, {}, huge))
+        self.assertIn("invalid", render_dashboard(Config(), {}, {}, huge))
 
     def test_views_render_clean_html_and_escaped_prometheus(self) -> None:
         cfg = Config(apply=False)

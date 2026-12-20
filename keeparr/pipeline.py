@@ -37,6 +37,9 @@ from keeparr.triage import classify_release, is_qbit_stalled
 
 log = logging.getLogger("keeparr.pipeline")
 
+_LAST_FAILING_INDEXERS_KEY = "last_failing_indexers"
+_PENDING_RECOVERED_INDEXERS_KEY = "pending_recovered_indexers"
+
 
 def _handle_indexer_recovery(
     cfg: Config,
@@ -51,25 +54,40 @@ def _handle_indexer_recovery(
     """Detect recovered Prowlarr indexers, reset affected backoffs, and alert on active outages."""
     failing_now = set(g_idx.metrics.get("failing_names") or [])
     healthy_now = set(g_idx.metrics.get("healthy_names") or [])
-    prev_failing = set(ledger.load_json("last_failing_indexers") or [])
+    prev_failing = set(ledger.load_json(_LAST_FAILING_INDEXERS_KEY) or [])
     recovered = prev_failing & healthy_now
     if recovered:
         report.recovered_indexers = sorted(recovered)
-        if apply and not read_only:
-            reset_n = ledger.reset_backoffs_for_recovered_indexers(recovered, now=now)
-            report.backoffs_reset_on_recovery = reset_n
-            if reset_n > 0:
-                ledger.record_audit(
-                    "recovery",
-                    "prowlarr",
-                    ",".join(report.recovered_indexers),
-                    "reset_backoffs",
-                    False,
-                    f"reset {reset_n} unit(s) after indexer recovery",
-                    now=now,
-                )
-    if g_idx.metrics and not read_only and (apply or not recovered):
-        ledger.save_json("last_failing_indexers", sorted(failing_now))
+    if g_idx.metrics and not read_only:
+        # The observed failing set is always persisted, in shadow mode too, so each failure/recovery
+        # transition is detected once and the stored state never goes stale. Shadow mode must not
+        # touch backoffs, so recoveries it observes are parked; the apply pass that later resets
+        # their backoffs reports them again in recovered_indexers.
+        pending = set(ledger.load_json(_PENDING_RECOVERED_INDEXERS_KEY) or [])
+        if apply:
+            to_reset = (recovered | pending) & healthy_now
+            if to_reset:
+                # Include recoveries first observed in shadow mode: this is the pass that acts on them.
+                report.recovered_indexers = sorted(to_reset)
+                reset_n = ledger.reset_backoffs_for_recovered_indexers(to_reset, now=now)
+                report.backoffs_reset_on_recovery = reset_n
+                if reset_n > 0:
+                    ledger.record_audit(
+                        "recovery",
+                        "prowlarr",
+                        ",".join(sorted(to_reset)),
+                        "reset_backoffs",
+                        False,
+                        f"reset {reset_n} unit(s) after indexer recovery",
+                        now=now,
+                    )
+            if pending:
+                ledger.save_json(_PENDING_RECOVERED_INDEXERS_KEY, [])
+        else:
+            still_pending = (pending | recovered) - failing_now
+            if still_pending != pending:
+                ledger.save_json(_PENDING_RECOVERED_INDEXERS_KEY, sorted(still_pending))
+        ledger.save_json(_LAST_FAILING_INDEXERS_KEY, sorted(failing_now))
 
     if failing_now and not read_only:
         send_alert(
@@ -171,20 +189,31 @@ def _triage_adapter_queue(
     now: float,
     path_exists_fn: Callable[[str], bool],
 ) -> None:
-    """Evaluate stalled strikes and classify every queue release for one adapter."""
-    for rel in queue:
-        active_download_ids.add(rel.download_id)
-        th = qbit_torrents.get(rel.download_id.lower()) if rel.protocol == "torrent" else None
-        strikes = 0
-        if th is not None:
-            if is_qbit_stalled(th):
-                if apply and not read_only:
-                    strikes = ledger.record_stalled_strike(rel.download_id, now=now)
-                else:
-                    strikes = ledger.get_stalled_strikes(rel.download_id) + 1
-            elif apply and not read_only:
-                ledger.clear_stalled_strike(rel.download_id)
+    """Evaluate stalled strikes and classify every queue release for one adapter.
 
+    Runs in two phases so no SQLite write transaction is held during network IO:
+    1. strike bookkeeping for the whole queue in one short, atomic, DB-only transaction;
+    2. classification (which may call the *arr manualimport API) with no transaction open.
+    """
+    strikes_by_id: dict[str, int] = {}
+    with ledger.batch() if (apply and not read_only) else nullcontext():
+        for rel in queue:
+            active_download_ids.add(rel.download_id)
+            th = qbit_torrents.get(rel.download_id.lower()) if rel.protocol == "torrent" else None
+            strikes = 0
+            if th is not None:
+                if is_qbit_stalled(th):
+                    if apply and not read_only:
+                        strikes = ledger.record_stalled_strike(rel.download_id, now=now)
+                    else:
+                        strikes = ledger.get_stalled_strikes(rel.download_id) + 1
+                elif apply and not read_only:
+                    ledger.clear_stalled_strike(rel.download_id)
+            strikes_by_id[rel.download_id] = strikes
+
+    for rel in queue:
+        th = qbit_torrents.get(rel.download_id.lower()) if rel.protocol == "torrent" else None
+        strikes = strikes_by_id.get(rel.download_id, 0)
         prior = ledger.target_triage_count(ad.name, rel.target_id, now=now)
         decision = classify_release(
             rel,
@@ -239,21 +268,20 @@ def _sync_and_triage(
                 "queue_rows": sum(r.episode_count for r in queue),
             }
 
-            with ledger.batch() if (apply and not read_only) else nullcontext():
-                _triage_adapter_queue(
-                    ad,
-                    queue,
-                    cfg,
-                    ledger,
-                    qbit_torrents,
-                    report,
-                    active_target_keys,
-                    active_download_ids,
-                    apply=apply,
-                    read_only=read_only,
-                    now=now,
-                    path_exists_fn=path_exists_fn,
-                )
+            _triage_adapter_queue(
+                ad,
+                queue,
+                cfg,
+                ledger,
+                qbit_torrents,
+                report,
+                active_target_keys,
+                active_download_ids,
+                apply=apply,
+                read_only=read_only,
+                now=now,
+                path_exists_fn=path_exists_fn,
+            )
         except ArrClientError as exc:
             all_adapters_synced = False
             msg = f"{ad.name} sync failed: {exc}"
@@ -263,6 +291,12 @@ def _sync_and_triage(
     if apply and not read_only and all_adapters_synced:
         ledger.prune_stalled_strikes(active_download_ids)
     return all_units, unit_states, active_target_keys
+
+
+def _report_bookkeeping_failure(report: CycleReport, upstream_done: str, step: str, exc: Exception) -> None:
+    msg = f"{upstream_done} but {step} failed: {exc}"
+    log.error(msg)
+    report.errors.append(msg)
 
 
 def _execute_triage(
@@ -330,18 +364,22 @@ def _execute_triage(
                         blocklist=decision.blocklist,
                         skip_redownload=True,
                     )
-                    ledger.clear_stalled_strike(rel.download_id)
-                if decision.trigger_research:
-                    for u in units_by_target.get((rel.service, rel.target_id), ()):
-                        if ledger.reset_unit_backoff(u.key):
-                            prev = unit_states.get(u.key)
-                            unit_states[u.key] = UnitState(
-                                unit_key=u.key,
-                                attempts=0,
-                                last_missing=prev.last_missing if prev else u.missing_count,
-                                last_searched_at=prev.last_searched_at if prev else 0.0,
-                                next_eligible_at=0.0,
-                            )
+            except Exception as exc:  # noqa: BLE001 - one bad queue item must not abort the pass
+                msg = f"triage {action_label} failed for {rel.title}: {exc}"
+                log.error(msg)
+                report.errors.append(msg)
+                continue
+
+            # The upstream action has happened: it counts against the per-cycle cap and is
+            # reported even if local bookkeeping fails. Each bookkeeping step is independent, so a
+            # failure in one (reported loudly) never skips the others -- in particular the
+            # re-search reset still runs for a release that was removed with skip_redownload.
+            triage_taken += 1
+            report.triage_executed.append(
+                {"action": action_label, "service": rel.service, "title": rel.title, "reason": decision.reason}
+            )
+            upstream_done = f"triage {action_label} was executed upstream for {rel.title}"
+            try:
                 ledger.record_triage(
                     rel.service,
                     rel.target_id,
@@ -352,24 +390,41 @@ def _execute_triage(
                     decision.reason,
                     now=now,
                 )
-                report.triage_executed.append(
-                    {"action": action_label, "service": rel.service, "title": rel.title, "reason": decision.reason}
+            except Exception as exc:  # noqa: BLE001
+                _report_bookkeeping_failure(report, upstream_done, "recording it", exc)
+            if decision.kind != TriageKind.AUTO_MANUAL_IMPORT:
+                try:
+                    ledger.clear_stalled_strike(rel.download_id)
+                except Exception as exc:  # noqa: BLE001
+                    _report_bookkeeping_failure(report, upstream_done, "clearing its stalled strikes", exc)
+            if decision.trigger_research:
+                for u in units_by_target.get((rel.service, rel.target_id), ()):
+                    try:
+                        was_reset = ledger.reset_unit_backoff(u.key)
+                    except Exception as exc:  # noqa: BLE001
+                        _report_bookkeeping_failure(report, upstream_done, f"resetting backoff for {u.key}", exc)
+                        break  # ledger likely unavailable: don't pay the busy timeout once per remaining unit
+                    if was_reset:
+                        prev = unit_states.get(u.key)
+                        unit_states[u.key] = UnitState(
+                            unit_key=u.key,
+                            attempts=0,
+                            last_missing=prev.last_missing if prev else u.missing_count,
+                            last_searched_at=prev.last_searched_at if prev else 0.0,
+                            next_eligible_at=0.0,
+                        )
+            if decision.kind == TriageKind.MALWARE_TRAP:
+                # A lost malware alert for an already-removed torrent must be visible in the report.
+                send_alert(
+                    cfg,
+                    ledger,
+                    alert_key=f"malware:{rel.download_id}",
+                    title="keeparr: Blocked malware torrent",
+                    body=f"[{rel.service}] {rel.title}\n{decision.reason}",
+                    priority="high",
+                    now=now,
+                    errors=report.errors,
                 )
-                triage_taken += 1
-                if decision.kind == TriageKind.MALWARE_TRAP:
-                    send_alert(
-                        cfg,
-                        ledger,
-                        alert_key=f"malware:{rel.download_id}",
-                        title="keeparr: Blocked malware torrent",
-                        body=f"[{rel.service}] {rel.title}\n{decision.reason}",
-                        priority="high",
-                        now=now,
-                    )
-            except (ArrClientError, OSError) as exc:
-                msg = f"triage {action_label} failed for {rel.title}: {exc}"
-                log.error(msg)
-                report.errors.append(msg)
 
     if human_review_items and not read_only:
         send_alert(
@@ -426,6 +481,12 @@ def _execute_searches(
         ad = adapter_by_name[u.service]
         try:
             resp = ad.trigger_search(u)
+        except Exception as exc:  # noqa: BLE001 - one bad search must not abort the pass
+            msg = f"search failed for {u.key} ({u.title}): {exc}"
+            log.error(msg)
+            report.errors.append(msg)
+            continue
+        try:
             next_ts = ledger.record_search(
                 u.key,
                 u.service,
@@ -449,8 +510,8 @@ def _execute_searches(
                     "next_eligible_at": round(next_ts),
                 }
             )
-        except (ArrClientError, OSError) as exc:
-            msg = f"search failed for {u.key} ({u.title}): {exc}"
+        except Exception as exc:  # noqa: BLE001 - surface loudly, keep dispatching remaining searches
+            msg = f"search was triggered for {u.key} ({u.title}) but recording it failed: {exc}"
             log.error(msg)
             report.errors.append(msg)
 

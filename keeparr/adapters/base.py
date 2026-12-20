@@ -33,13 +33,17 @@ def parse_iso_epoch(raw: str | None) -> float:
 
 
 def path_inside(candidate_path: str, folder: str) -> bool:
-    """True when `candidate_path` equals or resides strictly inside `folder`."""
+    """True when `candidate_path` equals or resides strictly inside `folder`.
+
+    Deliberately conservative: the filesystem root never counts as a containing folder
+    (``path_inside("/a", "/")`` is False), so a release reporting ``outputPath="/"`` cannot
+    make every library file look like it lives inside its download folder.
+    """
     if not candidate_path or not folder:
         return False
     norm_c = os.path.normpath(candidate_path)
     norm_f = os.path.normpath(folder)
-    prefix = norm_f if norm_f.endswith(os.sep) else norm_f + os.sep
-    return norm_c == norm_f or norm_c.startswith(prefix)
+    return norm_c == norm_f or norm_c.startswith(norm_f + os.sep)
 
 
 class HttpClient:
@@ -74,7 +78,13 @@ class HttpClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         expect_json: bool = True,
+        allow_empty_body: bool = False,
     ) -> Any:
+        """Issue one request; every failure (transport, HTTP status, decoding) is an ArrClientError.
+
+        With `expect_json`, an empty response body is a decode failure unless the caller
+        explicitly opts in via `allow_empty_body` (in which case `{}` is returned).
+        """
         url = f"{self.base_url}{path}"
         try:
             resp = self.session.request(
@@ -87,15 +97,20 @@ class HttpClient:
             resp.raise_for_status()
             if not expect_json:
                 return None
-            return resp.json() if resp.content else {}
-        except (requests.RequestException, ValueError) as exc:
+            if allow_empty_body and not resp.content:
+                return {}
+            return resp.json()
+        except Exception as exc:  # noqa: BLE001 - callers rely on ArrClientError for *every* failure
             raise ArrClientError(f"{method} {url}: {scrub_secrets(str(exc))}") from exc
 
     def get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        # An empty 200 body is never a valid listing (e.g. /api/v3/series): treating it as
+        # "no items" would let catalog sync prune every tracked unit.
         return self._request("GET", path, params=params, expect_json=True)
 
     def post_json(self, path: str, payload: dict[str, Any]) -> Any:
-        return self._request("POST", path, json_body=payload, expect_json=True)
+        # POST /api/v3/command historically tolerated an empty acknowledgement body.
+        return self._request("POST", path, json_body=payload, expect_json=True, allow_empty_body=True)
 
     def delete(
         self,

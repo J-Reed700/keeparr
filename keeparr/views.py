@@ -29,7 +29,7 @@ def _finite_float_or_none(raw: Any) -> float | None:
         return None
     try:
         val = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return val if math.isfinite(val) else None
 

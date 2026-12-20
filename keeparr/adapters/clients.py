@@ -122,7 +122,7 @@ class QbitClient:
             return resp.json()
         except ArrClientError:
             raise
-        except (requests.RequestException, ValueError, RuntimeError) as exc:
+        except Exception as exc:  # noqa: BLE001 - callers rely on ArrClientError for *every* failure
             safe_msg = scrub_secrets(str(exc), extra_secrets)
             raise ArrClientError(f"qBittorrent query {path} failed: {safe_msg}") from exc
 

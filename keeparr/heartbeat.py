@@ -15,6 +15,8 @@ from keeparr.config import Config
 HEARTBEAT_FILENAME = "heartbeat.json"
 MAX_CONSECUTIVE_FAILURES = 5
 MIN_STALE_SECONDS = 900
+MAX_CLOCK_SKEW_SECONDS = 300
+_MAX_FAILURES_FIELD = 1_000_000_000
 
 
 @dataclass(frozen=True)
@@ -76,12 +78,24 @@ def evaluate_health(cfg: Config, *, now: float | None = None) -> HealthStatus:
             raise ValueError("boolean heartbeat field")
         ts_val = float(raw_ts or 0)
         failures = int(raw_failures or 0)
-        if not math.isfinite(ts_val):
-            raise ValueError("non-finite heartbeat timestamp")
-    except (TypeError, ValueError):
+        if not math.isfinite(ts_val) or ts_val < 0:
+            raise ValueError("heartbeat timestamp out of range")
+        if not 0 <= failures <= _MAX_FAILURES_FIELD:
+            raise ValueError("consecutive_failures out of range")
+    except (TypeError, ValueError, OverflowError):
         return HealthStatus(
             ok=False,
             reason="malformed heartbeat.json fields",
+            heartbeat=hb,
+            age_seconds=None,
+            stale_limit_seconds=stale_limit,
+        )
+
+    ahead = ts_val - now
+    if ahead > MAX_CLOCK_SKEW_SECONDS:
+        return HealthStatus(
+            ok=False,
+            reason=f"heartbeat timestamp {ahead:.0f}s in the future (> {MAX_CLOCK_SKEW_SECONDS}s clock skew)",
             heartbeat=hb,
             age_seconds=None,
             stale_limit_seconds=stale_limit,

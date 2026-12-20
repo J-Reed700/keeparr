@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import logging
-import sqlite3
 import time
+from urllib.parse import urlsplit
 
 import requests
 
@@ -13,6 +13,21 @@ from keeparr.ledger import Ledger
 from keeparr.models import scrub_secrets
 
 log = logging.getLogger("keeparr.notify")
+
+
+def _webhook_url_secrets(url: str) -> tuple[str, ...]:
+    """URL pieces that may carry secrets (ntfy topic path, query, userinfo), longest first.
+
+    Transport errors name host and request path separately ("... with url: /topic"), so
+    redacting only the full URL is not enough.
+    """
+    parts = urlsplit(url)
+    candidates = {url, parts.query, parts.username or "", parts.password or ""}
+    if len(parts.path) > 1:
+        candidates.add(parts.path)
+        if parts.query:
+            candidates.add(f"{parts.path}?{parts.query}")
+    return tuple(sorted((c for c in candidates if c), key=len, reverse=True))
 
 
 def send_alert(
@@ -24,14 +39,20 @@ def send_alert(
     body: str,
     priority: str = "default",
     now: float | None = None,
+    errors: list[str] | None = None,
 ) -> bool:
-    """Send an ntfy/webhook alert if configured and outside cooldown. Never raises."""
+    """Send an ntfy/webhook alert if configured and outside cooldown. Never raises.
+
+    Webhook delivery failures (unreachable endpoint, HTTP error) are only logged: an alerting
+    outage must not fail the pass. Any other failure (e.g. a ledger error in the cooldown
+    check) is logged and, when `errors` is given, also appended to it.
+    """
     if not cfg.notify_webhook_url:
         return False
     now = time.time() if now is None else now
-    if not ledger.can_notify(alert_key, cfg.notify_cooldown_seconds, now=now):
-        return False
     try:
+        if not ledger.can_notify(alert_key, cfg.notify_cooldown_seconds, now=now):
+            return False
         resp = requests.post(
             cfg.notify_webhook_url,
             data=body.encode("utf-8"),
@@ -46,6 +67,13 @@ def send_alert(
         ledger.mark_notified(alert_key, now=now)
         ledger.record_audit("notify", "keeparr", alert_key, "alert_sent", False, title, now=now)
         return True
-    except (requests.RequestException, OSError, sqlite3.Error) as exc:
-        log.warning("notify failed for %s: %s", alert_key, scrub_secrets(str(exc)))
+    except requests.RequestException as exc:
+        safe_msg = scrub_secrets(str(exc), _webhook_url_secrets(cfg.notify_webhook_url))
+        log.warning("notify webhook delivery failed for %s: %s", alert_key, safe_msg)
+        return False
+    except Exception as exc:  # noqa: BLE001 - alerting is best-effort and must never abort a pass
+        safe_msg = scrub_secrets(str(exc), _webhook_url_secrets(cfg.notify_webhook_url))
+        log.warning("notify failed for %s: %s", alert_key, safe_msg)
+        if errors is not None:
+            errors.append(f"alert {alert_key} could not be sent: {safe_msg}")
         return False
