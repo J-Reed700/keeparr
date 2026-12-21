@@ -7,8 +7,8 @@ import logging
 import time
 from typing import Any
 
-from keeparr.config import Config
-from keeparr.models import ManualImportCandidate, UnitKind, WorkUnit
+from tendd.config import Config
+from tendd.models import ManualImportCandidate, UnitKind, WorkUnit
 
 from .base import (
     ArrClientError,
@@ -17,7 +17,7 @@ from .base import (
     parse_iso_epoch,
 )
 
-log = logging.getLogger("keeparr.adapters.sonarr")
+log = logging.getLogger("tendd.adapters.sonarr")
 
 ACTIVE_COMMAND_NAMES = frozenset(
     {"SeasonSearch", "EpisodeSearch", "SeriesSearch", "MissingEpisodeSearch", "ManualImport"}

@@ -155,14 +155,14 @@ class Config:
     def from_env(cls) -> Config:
         d = cls()
         return cls(
-            apply=_env_bool("KEEPARR_APPLY", d.apply),
-            log_level=_env_str("KEEPARR_LOG_LEVEL", d.log_level).upper(),
-            state_dir=_env_str("KEEPARR_STATE_DIR", d.state_dir),
-            interval_seconds=_env_int("KEEPARR_INTERVAL", d.interval_seconds),
-            pass_deadline_seconds=_env_int("KEEPARR_PASS_DEADLINE", d.pass_deadline_seconds),
-            http_port=_env_int("KEEPARR_HTTP_PORT", d.http_port),
-            http_host=_env_str("KEEPARR_HTTP_HOST", d.http_host),
-            http_timeout_seconds=_env_int("KEEPARR_HTTP_TIMEOUT", d.http_timeout_seconds),
+            apply=_env_bool("TENDD_APPLY", d.apply),
+            log_level=_env_str("TENDD_LOG_LEVEL", d.log_level).upper(),
+            state_dir=_env_str("TENDD_STATE_DIR", d.state_dir),
+            interval_seconds=_env_int("TENDD_INTERVAL", d.interval_seconds),
+            pass_deadline_seconds=_env_int("TENDD_PASS_DEADLINE", d.pass_deadline_seconds),
+            http_port=_env_int("TENDD_HTTP_PORT", d.http_port),
+            http_host=_env_str("TENDD_HTTP_HOST", d.http_host),
+            http_timeout_seconds=_env_int("TENDD_HTTP_TIMEOUT", d.http_timeout_seconds),
             sonarr_url=_env_url("SONARR_URL", d.sonarr_url),
             sonarr_api_key=_env_str("SONARR_API_KEY", d.sonarr_api_key),
             radarr_url=_env_url("RADARR_URL", d.radarr_url),
@@ -177,61 +177,61 @@ class Config:
             jellyfin_url=_env_url("JELLYFIN_URL", d.jellyfin_url),
             jellyfin_token=_env_str("JELLYFIN_TOKEN", d.jellyfin_token),
             notify_webhook_url=_env_str("NOTIFY_WEBHOOK_URL", d.notify_webhook_url),
-            notify_cooldown_seconds=_env_int("KEEPARR_NOTIFY_COOLDOWN", d.notify_cooldown_seconds),
+            notify_cooldown_seconds=_env_int("TENDD_NOTIFY_COOLDOWN", d.notify_cooldown_seconds),
             storage_path=_env_str(
-                "KEEPARR_STORAGE_PATH",
-                _env_str("KEEPARR_MERGED_PATH", d.storage_path),
+                "TENDD_STORAGE_PATH",
+                _env_str("TENDD_MERGED_PATH", d.storage_path),
             ),
-            require_mergerfs=_env_bool("KEEPARR_REQUIRE_MERGERFS", d.require_mergerfs),
+            require_mergerfs=_env_bool("TENDD_REQUIRE_MERGERFS", d.require_mergerfs),
             min_storage_free_gib=_env_float(
-                "KEEPARR_MIN_STORAGE_FREE_GIB",
-                _env_float("KEEPARR_MIN_MERGED_FREE_GIB", d.min_storage_free_gib),
+                "TENDD_MIN_STORAGE_FREE_GIB",
+                _env_float("TENDD_MIN_MERGED_FREE_GIB", d.min_storage_free_gib),
             ),
             scratch_path=_env_str(
-                "KEEPARR_SCRATCH_PATH",
-                _env_str("KEEPARR_NVME_PATH", d.scratch_path),
+                "TENDD_SCRATCH_PATH",
+                _env_str("TENDD_NVME_PATH", d.scratch_path),
             ),
             min_scratch_free_gib=_env_float(
-                "KEEPARR_MIN_SCRATCH_FREE_GIB",
-                _env_float("KEEPARR_MIN_NVME_FREE_GIB", d.min_scratch_free_gib),
+                "TENDD_MIN_SCRATCH_FREE_GIB",
+                _env_float("TENDD_MIN_NVME_FREE_GIB", d.min_scratch_free_gib),
             ),
-            max_active_downloads=_env_int("KEEPARR_MAX_ACTIVE_DOWNLOADS", d.max_active_downloads),
-            max_active_arr_commands=_env_int("KEEPARR_MAX_ACTIVE_ARR_COMMANDS", d.max_active_arr_commands),
-            require_healthy_indexer=_env_bool("KEEPARR_REQUIRE_HEALTHY_INDEXER", d.require_healthy_indexer),
-            max_searches_per_cycle=_env_int("KEEPARR_MAX_SEARCHES_PER_CYCLE", d.max_searches_per_cycle),
-            max_searches_per_day=_env_int("KEEPARR_MAX_SEARCHES_PER_DAY", d.max_searches_per_day),
+            max_active_downloads=_env_int("TENDD_MAX_ACTIVE_DOWNLOADS", d.max_active_downloads),
+            max_active_arr_commands=_env_int("TENDD_MAX_ACTIVE_ARR_COMMANDS", d.max_active_arr_commands),
+            require_healthy_indexer=_env_bool("TENDD_REQUIRE_HEALTHY_INDEXER", d.require_healthy_indexer),
+            max_searches_per_cycle=_env_int("TENDD_MAX_SEARCHES_PER_CYCLE", d.max_searches_per_cycle),
+            max_searches_per_day=_env_int("TENDD_MAX_SEARCHES_PER_DAY", d.max_searches_per_day),
             max_daily_show_searches_per_day=_env_int(
-                "KEEPARR_MAX_DAILY_SHOW_SEARCHES_PER_DAY", d.max_daily_show_searches_per_day
+                "TENDD_MAX_DAILY_SHOW_SEARCHES_PER_DAY", d.max_daily_show_searches_per_day
             ),
             min_radarr_searches_per_cycle=_env_int(
-                "KEEPARR_MIN_RADARR_PER_CYCLE", d.min_radarr_searches_per_cycle
+                "TENDD_MIN_RADARR_PER_CYCLE", d.min_radarr_searches_per_cycle
             ),
             max_radarr_searches_per_cycle=_env_int(
-                "KEEPARR_MAX_RADARR_SEARCHES_PER_CYCLE", d.max_radarr_searches_per_cycle
+                "TENDD_MAX_RADARR_SEARCHES_PER_CYCLE", d.max_radarr_searches_per_cycle
             ),
-            enable_cutoff_upgrades=_env_bool("KEEPARR_ENABLE_CUTOFF_UPGRADES", d.enable_cutoff_upgrades),
+            enable_cutoff_upgrades=_env_bool("TENDD_ENABLE_CUTOFF_UPGRADES", d.enable_cutoff_upgrades),
             max_upgrade_searches_per_day=_env_int(
-                "KEEPARR_MAX_UPGRADE_SEARCHES_PER_DAY", d.max_upgrade_searches_per_day
+                "TENDD_MAX_UPGRADE_SEARCHES_PER_DAY", d.max_upgrade_searches_per_day
             ),
             upgrade_cutoff_sample_limit=_env_int(
-                "KEEPARR_UPGRADE_SAMPLE_LIMIT", d.upgrade_cutoff_sample_limit
+                "TENDD_UPGRADE_SAMPLE_LIMIT", d.upgrade_cutoff_sample_limit
             ),
-            finish_line_max_missing=_env_int("KEEPARR_FINISH_LINE_MAX_MISSING", d.finish_line_max_missing),
-            watched_boost_points=_env_float("KEEPARR_WATCHED_BOOST_POINTS", d.watched_boost_points),
-            daily_season_ep_threshold=_env_int("KEEPARR_DAILY_SEASON_EP_THRESHOLD", d.daily_season_ep_threshold),
-            daily_series_ep_threshold=_env_int("KEEPARR_DAILY_SERIES_EP_THRESHOLD", d.daily_series_ep_threshold),
-            exclude_tags=_env_tuple_str("KEEPARR_EXCLUDE_TAGS", d.exclude_tags),
-            daily_tags=_env_tuple_str("KEEPARR_DAILY_TAGS", d.daily_tags),
-            backoff_hours=_env_tuple_int("KEEPARR_BACKOFF_HOURS", d.backoff_hours),
-            backoff_jitter_frac=_env_float("KEEPARR_BACKOFF_JITTER", d.backoff_jitter_frac),
-            max_triage_actions_per_cycle=_env_int("KEEPARR_MAX_TRIAGE_PER_CYCLE", d.max_triage_actions_per_cycle),
-            max_triage_retries_per_target=_env_int("KEEPARR_MAX_TRIAGE_RETRIES", d.max_triage_retries_per_target),
-            empty_import_grace_hours=_env_float("KEEPARR_EMPTY_IMPORT_GRACE_HOURS", d.empty_import_grace_hours),
+            finish_line_max_missing=_env_int("TENDD_FINISH_LINE_MAX_MISSING", d.finish_line_max_missing),
+            watched_boost_points=_env_float("TENDD_WATCHED_BOOST_POINTS", d.watched_boost_points),
+            daily_season_ep_threshold=_env_int("TENDD_DAILY_SEASON_EP_THRESHOLD", d.daily_season_ep_threshold),
+            daily_series_ep_threshold=_env_int("TENDD_DAILY_SERIES_EP_THRESHOLD", d.daily_series_ep_threshold),
+            exclude_tags=_env_tuple_str("TENDD_EXCLUDE_TAGS", d.exclude_tags),
+            daily_tags=_env_tuple_str("TENDD_DAILY_TAGS", d.daily_tags),
+            backoff_hours=_env_tuple_int("TENDD_BACKOFF_HOURS", d.backoff_hours),
+            backoff_jitter_frac=_env_float("TENDD_BACKOFF_JITTER", d.backoff_jitter_frac),
+            max_triage_actions_per_cycle=_env_int("TENDD_MAX_TRIAGE_PER_CYCLE", d.max_triage_actions_per_cycle),
+            max_triage_retries_per_target=_env_int("TENDD_MAX_TRIAGE_RETRIES", d.max_triage_retries_per_target),
+            empty_import_grace_hours=_env_float("TENDD_EMPTY_IMPORT_GRACE_HOURS", d.empty_import_grace_hours),
             stalled_download_grace_hours=_env_float(
-                "KEEPARR_STALLED_GRACE_HOURS", d.stalled_download_grace_hours
+                "TENDD_STALLED_GRACE_HOURS", d.stalled_download_grace_hours
             ),
-            stalled_torrent_strikes=_env_int("KEEPARR_STALLED_TORRENT_STRIKES", d.stalled_torrent_strikes),
-            block_malware_torrents=_env_bool("KEEPARR_BLOCK_MALWARE_TORRENTS", d.block_malware_torrents),
-            auto_manual_import=_env_bool("KEEPARR_AUTO_MANUAL_IMPORT", d.auto_manual_import),
-            check_paths_on_disk=_env_bool("KEEPARR_CHECK_PATHS_ON_DISK", d.check_paths_on_disk),
+            stalled_torrent_strikes=_env_int("TENDD_STALLED_TORRENT_STRIKES", d.stalled_torrent_strikes),
+            block_malware_torrents=_env_bool("TENDD_BLOCK_MALWARE_TORRENTS", d.block_malware_torrents),
+            auto_manual_import=_env_bool("TENDD_AUTO_MANUAL_IMPORT", d.auto_manual_import),
+            check_paths_on_disk=_env_bool("TENDD_CHECK_PATHS_ON_DISK", d.check_paths_on_disk),
         )

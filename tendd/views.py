@@ -7,9 +7,9 @@ import html
 import math
 from typing import Any
 
-from keeparr import __version__
-from keeparr.config import Config
-from keeparr.models import TriageKind
+from tendd import __version__
+from tendd.config import Config
+from tendd.models import TriageKind
 
 
 def _prom_escape(value: str) -> str:
@@ -111,7 +111,7 @@ def render_dashboard(
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="60">
-<title>keeparr v{html.escape(__version__)}</title>
+<title>tendd v{html.escape(__version__)}</title>
 <style>
 body{{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px;line-height:1.5}}
 .wrap{{max-width:1040px;margin:0 auto}}
@@ -125,7 +125,7 @@ th,td{{padding:9px 12px;border-bottom:1px solid #334155;text-align:left}} th{{ba
 .ok{{background:#065f46;color:#a7f3d0}} .warn{{background:#92400e;color:#fde68a}} .err{{background:#991b1b;color:#fecaca}}
 .muted{{color:#64748b}} a{{color:#7dd3fc;text-decoration:none}} code{{font-size:12px;color:#cbd5e1}}
 </style></head><body><div class="wrap">
-<h1>keeparr v{html.escape(__version__)} {mode_badge}</h1>
+<h1>tendd v{html.escape(__version__)} {mode_badge}</h1>
 <div class="muted">Last pass: {html.escape(ts_str)} ({html.escape(str(hb.get("duration_s", "?")))}s) &middot;
 <a href="/status">/status</a> &middot; <a href="/plan">/plan</a> &middot; <a href="/history">/history</a> &middot; <a href="/metrics">/metrics</a></div>
 <div class="cards">
@@ -141,7 +141,7 @@ th,td{{padding:9px 12px;border-bottom:1px solid #334155;text-align:left}} th{{ba
 <table><thead><tr><th>Service</th><th>Missing</th><th>Cutoff Upgrades</th><th>Daily Units</th><th>Queue</th></tr></thead><tbody>{cat_html}</tbody></table>
 <h2>Last Planned Searches (★ = Watch Boost)</h2>
 <table><thead><tr><th>Tier</th><th>Title</th><th>Score</th><th>Key</th></tr></thead><tbody>{plan_html}</tbody></table>
-<h2>Human Review Queue (<code>keeparr dismiss &lt;id&gt;</code>)</h2>
+<h2>Human Review Queue (<code>tendd dismiss &lt;id&gt;</code>)</h2>
 <table><thead><tr><th>Service</th><th>Download ID</th><th>Title</th><th>Reason</th></tr></thead><tbody>{review_html}</tbody></table>
 </div></body></html>"""
 
@@ -154,41 +154,41 @@ def render_prometheus_metrics(
 ) -> str:
     """Format current ledger and cycle metrics in Prometheus exposition format."""
     lines = [
-        "# HELP keeparr_apply_mode 1 when live mutations are enabled, 0 in shadow mode.",
-        "# TYPE keeparr_apply_mode gauge",
-        f"keeparr_apply_mode {1 if cfg.apply else 0}",
-        "# HELP keeparr_guards_ok 1 when all pre-flight guards passed on last pass.",
-        "# TYPE keeparr_guards_ok gauge",
-        f"keeparr_guards_ok {1 if report.get('guards_ok') else 0}",
-        "# HELP keeparr_live_searches_24h Live searches executed in trailing 24 hours.",
-        "# TYPE keeparr_live_searches_24h gauge",
-        f"keeparr_live_searches_24h {stats.get('live_searches_24h', 0)}",
-        "# HELP keeparr_daily_show_searches_24h Daily/talk-show searches executed in trailing 24 hours.",
-        "# TYPE keeparr_daily_show_searches_24h gauge",
-        f"keeparr_daily_show_searches_24h {stats.get('daily_show_searches_24h', 0)}",
-        "# HELP keeparr_upgrade_searches_24h Cutoff-unmet upgrade searches executed in trailing 24 hours.",
-        "# TYPE keeparr_upgrade_searches_24h gauge",
-        f"keeparr_upgrade_searches_24h {stats.get('upgrade_searches_24h', 0)}",
-        "# HELP keeparr_watched_titles Active Continue Watching / Next Up titles from media server oracle.",
-        "# TYPE keeparr_watched_titles gauge",
-        f"keeparr_watched_titles {report.get('watched_titles_count', 0)}",
-        "# HELP keeparr_tracked_units Missing/upgrade units currently tracked in ledger.",
-        "# TYPE keeparr_tracked_units gauge",
-        f"keeparr_tracked_units {stats.get('tracked_units', 0)}",
-        "# HELP keeparr_cooling_down_units Tracked units currently in backoff cooldown.",
-        "# TYPE keeparr_cooling_down_units gauge",
-        f"keeparr_cooling_down_units {stats.get('cooling_down_units', 0)}",
-        "# HELP keeparr_last_pass_timestamp_seconds Unix epoch of last completed pass.",
-        "# TYPE keeparr_last_pass_timestamp_seconds gauge",
-        f"keeparr_last_pass_timestamp_seconds {_prom_ts(hb.get('ts'))}",
+        "# HELP tendd_apply_mode 1 when live mutations are enabled, 0 in shadow mode.",
+        "# TYPE tendd_apply_mode gauge",
+        f"tendd_apply_mode {1 if cfg.apply else 0}",
+        "# HELP tendd_guards_ok 1 when all pre-flight guards passed on last pass.",
+        "# TYPE tendd_guards_ok gauge",
+        f"tendd_guards_ok {1 if report.get('guards_ok') else 0}",
+        "# HELP tendd_live_searches_24h Live searches executed in trailing 24 hours.",
+        "# TYPE tendd_live_searches_24h gauge",
+        f"tendd_live_searches_24h {stats.get('live_searches_24h', 0)}",
+        "# HELP tendd_daily_show_searches_24h Daily/talk-show searches executed in trailing 24 hours.",
+        "# TYPE tendd_daily_show_searches_24h gauge",
+        f"tendd_daily_show_searches_24h {stats.get('daily_show_searches_24h', 0)}",
+        "# HELP tendd_upgrade_searches_24h Cutoff-unmet upgrade searches executed in trailing 24 hours.",
+        "# TYPE tendd_upgrade_searches_24h gauge",
+        f"tendd_upgrade_searches_24h {stats.get('upgrade_searches_24h', 0)}",
+        "# HELP tendd_watched_titles Active Continue Watching / Next Up titles from media server oracle.",
+        "# TYPE tendd_watched_titles gauge",
+        f"tendd_watched_titles {report.get('watched_titles_count', 0)}",
+        "# HELP tendd_tracked_units Missing/upgrade units currently tracked in ledger.",
+        "# TYPE tendd_tracked_units gauge",
+        f"tendd_tracked_units {stats.get('tracked_units', 0)}",
+        "# HELP tendd_cooling_down_units Tracked units currently in backoff cooldown.",
+        "# TYPE tendd_cooling_down_units gauge",
+        f"tendd_cooling_down_units {stats.get('cooling_down_units', 0)}",
+        "# HELP tendd_last_pass_timestamp_seconds Unix epoch of last completed pass.",
+        "# TYPE tendd_last_pass_timestamp_seconds gauge",
+        f"tendd_last_pass_timestamp_seconds {_prom_ts(hb.get('ts'))}",
     ]
     catalog = report.get("catalog_summary") or {}
     if catalog:
         catalog_families: tuple[tuple[str, str, str], ...] = (
-            ("keeparr_missing_units", "Missing searchable units per *arr service.", "missing_units"),
-            ("keeparr_missing_items", "Missing items (episodes/movies) per *arr service.", "missing_items"),
-            ("keeparr_upgrade_units", "Cutoff-unmet upgrade units per *arr service.", "upgrade_units"),
-            ("keeparr_queue_releases", "Grouped queue releases per *arr service.", "queue_releases"),
+            ("tendd_missing_units", "Missing searchable units per *arr service.", "missing_units"),
+            ("tendd_missing_items", "Missing items (episodes/movies) per *arr service.", "missing_items"),
+            ("tendd_upgrade_units", "Cutoff-unmet upgrade units per *arr service.", "upgrade_units"),
+            ("tendd_queue_releases", "Grouped queue releases per *arr service.", "queue_releases"),
         )
         for metric_name, help_text, field_key in catalog_families:
             lines.append(f"# HELP {metric_name} {help_text}")
@@ -199,9 +199,9 @@ def render_prometheus_metrics(
 
     triage_counts = report.get("triage_counts") or {}
     if triage_counts:
-        lines.append("# HELP keeparr_triage_releases Queue releases grouped by triage verdict.")
-        lines.append("# TYPE keeparr_triage_releases gauge")
+        lines.append("# HELP tendd_triage_releases Queue releases grouped by triage verdict.")
+        lines.append("# TYPE tendd_triage_releases gauge")
         for kind, count in triage_counts.items():
             k = _prom_escape(str(kind))
-            lines.append(f'keeparr_triage_releases{{kind="{k}"}} {count}')
+            lines.append(f'tendd_triage_releases{{kind="{k}"}} {count}')
     return "\n".join(lines) + "\n"

@@ -10,7 +10,7 @@ import os
 import time
 from typing import Callable
 
-from keeparr.adapters.base import (
+from tendd.adapters.base import (
     ArrAdapter,
     ArrClientError,
     DownloadQueueOracle,
@@ -18,10 +18,10 @@ from keeparr.adapters.base import (
     TorrentOracle,
     WatchOracle,
 )
-from keeparr.config import Config
-from keeparr.guards import check_backpressure, check_indexers, check_storage
-from keeparr.ledger import Ledger
-from keeparr.models import (
+from tendd.config import Config
+from tendd.guards import check_backpressure, check_indexers, check_storage
+from tendd.ledger import Ledger
+from tendd.models import (
     CycleReport,
     GuardCheck,
     PlannedSearch,
@@ -31,11 +31,11 @@ from keeparr.models import (
     UnitState,
     WorkUnit,
 )
-from keeparr.notify import send_alert
-from keeparr.planner import build_search_plan
-from keeparr.triage import classify_release, is_qbit_stalled
+from tendd.notify import send_alert
+from tendd.planner import build_search_plan
+from tendd.triage import classify_release, is_qbit_stalled
 
-log = logging.getLogger("keeparr.pipeline")
+log = logging.getLogger("tendd.pipeline")
 
 _LAST_FAILING_INDEXERS_KEY = "last_failing_indexers"
 _PENDING_RECOVERED_INDEXERS_KEY = "pending_recovered_indexers"
@@ -94,7 +94,7 @@ def _handle_indexer_recovery(
             cfg,
             ledger,
             alert_key=f"indexer_failing:{','.join(sorted(failing_now))}",
-            title="keeparr: Prowlarr indexer warning",
+            title="tendd: Prowlarr indexer warning",
             body=f"Failing indexers: {', '.join(sorted(failing_now))} ({g_idx.detail})",
             priority="low",
             now=now,
@@ -420,7 +420,7 @@ def _execute_triage(
                     cfg,
                     ledger,
                     alert_key=f"malware:{rel.download_id}",
-                    title="keeparr: Blocked malware torrent",
+                    title="tendd: Blocked malware torrent",
                     body=f"[{rel.service}] {rel.title}\n{decision.reason}",
                     priority="high",
                     now=now,
@@ -432,7 +432,7 @@ def _execute_triage(
             cfg,
             ledger,
             alert_key=f"human_review:{len(human_review_items)}",
-            title=f"keeparr: {len(human_review_items)} queue item(s) need review",
+            title=f"tendd: {len(human_review_items)} queue item(s) need review",
             body="\n".join(human_review_items[:10]),
             priority="default",
             now=now,
@@ -535,7 +535,7 @@ def run_pass(
     path_exists_fn: Callable[[str], bool] = os.path.exists,
     storage_guard_fn: Callable[[Config], GuardCheck] | None = None,
 ) -> CycleReport:
-    """Execute one complete, idempotent keeparr pass."""
+    """Execute one complete, idempotent tendd pass."""
     now = time.time() if now is None else now
     apply = False if read_only else (cfg.apply if apply_override is None else apply_override)
     report = CycleReport(started_at=now, apply=apply)
@@ -596,13 +596,13 @@ def run_pass(
         failed = [f"{g.name}: {g.detail}" for g in report.guards if not g.ok]
         report.skipped_reason = "; ".join(failed)
         if not read_only:
-            ledger.record_audit("guard", "keeparr", "preflight", "skip_searches", not apply, report.skipped_reason, now=now)
+            ledger.record_audit("guard", "tendd", "preflight", "skip_searches", not apply, report.skipped_reason, now=now)
             if not g_storage.ok:
                 send_alert(
                     cfg,
                     ledger,
                     alert_key="guard_storage_failed",
-                    title="keeparr: Storage guard paused searches",
+                    title="tendd: Storage guard paused searches",
                     body=g_storage.detail,
                     priority="high",
                     now=now,

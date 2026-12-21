@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import unittest
 
-from keeparr.adapters.sonarr import is_daily_or_talk_show
-from keeparr.config import Config
-from keeparr.ledger import UnitState
-from keeparr.models import PriorityTier, UnitKind, WorkUnit
-from keeparr.planner import build_search_plan, classify_tier
+from tendd.adapters.sonarr import is_daily_or_talk_show
+from tendd.config import Config
+from tendd.ledger import UnitState
+from tendd.models import PriorityTier, UnitKind, WorkUnit
+from tendd.planner import build_search_plan, classify_tier
 
 
 def _unit(

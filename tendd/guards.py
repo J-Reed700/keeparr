@@ -7,15 +7,15 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
-from keeparr.adapters.base import (
+from tendd.adapters.base import (
     ArrClientError,
     CommandCountOracle,
     DownloadQueueOracle,
     IndexerOracle,
     TorrentCountOracle,
 )
-from keeparr.config import Config
-from keeparr.models import GuardCheck
+from tendd.config import Config
+from tendd.models import GuardCheck
 
 
 def _mount_fstype(target: str) -> tuple[str | None, str | None]:

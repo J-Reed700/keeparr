@@ -5,12 +5,12 @@ import tempfile
 from typing import Any
 import unittest
 
-from keeparr.config import Config
-from keeparr.ledger import Ledger
-from keeparr.models import GuardCheck, PriorityTier, QueueRelease, TorrentHealth, TriageKind, UnitKind, WorkUnit
-from keeparr.pipeline import run_pass
-from keeparr.planner import build_search_plan
-from keeparr.triage import classify_release
+from tendd.config import Config
+from tendd.ledger import Ledger
+from tendd.models import GuardCheck, PriorityTier, QueueRelease, TorrentHealth, TriageKind, UnitKind, WorkUnit
+from tendd.pipeline import run_pass
+from tendd.planner import build_search_plan
+from tendd.triage import classify_release
 
 
 class V11FeatureTests(unittest.TestCase):
@@ -144,7 +144,7 @@ class V11FeatureTests(unittest.TestCase):
             cfg = Config(apply=True, state_dir=str(tmp_path), require_healthy_indexer=True, backoff_jitter_frac=0.0)
             ok_storage = lambda _: GuardCheck("storage", True, "ok")
 
-            with Ledger(tmp_path / "keeparr.db") as ledger:
+            with Ledger(tmp_path / "tendd.db") as ledger:
                 # Pass 1: Tabula Rasa is failing -> unit searched, enters 24h backoff tagged with Tabula Rasa
                 run_pass(
                     cfg,

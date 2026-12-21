@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import unittest
 
-from keeparr.config import Config
-from keeparr.models import ManualImportCandidate, QueueRelease, TorrentHealth, TriageKind
-from keeparr.triage import (
+from tendd.config import Config
+from tendd.models import ManualImportCandidate, QueueRelease, TorrentHealth, TriageKind
+from tendd.triage import (
     _retry_or_escalate,
     _rule_fallback_stalled,
     _rule_malware_trap,

@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from keeparr.ledger import Ledger, compute_backoff_seconds
+from tendd.ledger import Ledger, compute_backoff_seconds
 
 
 class LedgerTests(unittest.TestCase):
@@ -26,7 +26,7 @@ class LedgerTests(unittest.TestCase):
 
     def test_ledger_sync_progress_resets_backoff_and_dry_run_does_not_advance(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            db = Path(td) / "keeparr.db"
+            db = Path(td) / "tendd.db"
             now = 1_700_000_000.0
             with Ledger(db) as ledger:
                 st0 = ledger.sync_unit("sonarr:season:10:1", "sonarr", "season", "Show S01", 10, False, 5, now=now)
@@ -80,7 +80,7 @@ class LedgerTests(unittest.TestCase):
 
     def test_queue_triage_indexed_count_and_legacy_migration(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            db = Path(td) / "keeparr.db"
+            db = Path(td) / "tendd.db"
             now = 1_700_000_000.0
 
             # Seed a legacy v1.0 schema missing `created_at` and `idx_queue_triage_target`
@@ -132,7 +132,7 @@ class LedgerTests(unittest.TestCase):
 
     def test_retention_pruning_and_batch_transactions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            db = Path(td) / "keeparr.db"
+            db = Path(td) / "tendd.db"
             now = 1_700_000_000.0
             old = now - 100 * 86400.0
             recent = now - 5 * 86400.0
@@ -175,7 +175,7 @@ class LedgerTests(unittest.TestCase):
 
     def test_progress_reset_clears_failing_at_search(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            db = Path(td) / "keeparr.db"
+            db = Path(td) / "tendd.db"
             now = 1_700_000_000.0
             key = "sonarr:season:10:1"
             with Ledger(db) as ledger:

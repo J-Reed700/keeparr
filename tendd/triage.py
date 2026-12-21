@@ -15,8 +15,8 @@ import os
 import time
 from typing import Callable
 
-from keeparr.config import Config
-from keeparr.models import ManualImportCandidate, QueueRelease, TorrentHealth, TriageDecision, TriageKind
+from tendd.config import Config
+from tendd.models import ManualImportCandidate, QueueRelease, TorrentHealth, TriageDecision, TriageKind
 
 EMPTY_IMPORT_MARKERS = (
     "no files found are eligible for import",

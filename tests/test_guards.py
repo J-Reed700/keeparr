@@ -5,9 +5,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from keeparr.adapters.base import ArrClientError
-from keeparr.config import Config
-from keeparr.guards import check_backpressure, check_indexers, check_storage
+from tendd.adapters.base import ArrClientError
+from tendd.config import Config
+from tendd.guards import check_backpressure, check_indexers, check_storage
 
 
 class _StubAdapter:
@@ -101,7 +101,7 @@ class GuardsAndConfigTests(unittest.TestCase):
             for k in list(os.environ):
                 if k.startswith(
                     (
-                        "KEEPARR_",
+                        "TENDD_",
                         "SONARR_",
                         "RADARR_",
                         "PROWLARR_",
@@ -116,7 +116,7 @@ class GuardsAndConfigTests(unittest.TestCase):
             # With zero relevant env vars set, Config.from_env() MUST equal Config() field-for-field.
             self.assertEqual(Config.from_env(), Config())
 
-            os.environ["KEEPARR_LOG_LEVEL"] = "debug"
+            os.environ["TENDD_LOG_LEVEL"] = "debug"
             cfg_debug = Config.from_env()
             self.assertEqual(cfg_debug.log_level, "DEBUG")
             self.assertEqual(cfg_debug.service_search_quotas, {"radarr": (1, 2)})
@@ -128,15 +128,15 @@ class GuardsAndConfigTests(unittest.TestCase):
         saved = dict(os.environ)
         try:
             for k in (
-                "KEEPARR_STORAGE_PATH",
-                "KEEPARR_MERGED_PATH",
-                "KEEPARR_MIN_STORAGE_FREE_GIB",
-                "KEEPARR_MIN_MERGED_FREE_GIB",
-                "KEEPARR_SCRATCH_PATH",
-                "KEEPARR_NVME_PATH",
-                "KEEPARR_MIN_SCRATCH_FREE_GIB",
-                "KEEPARR_MIN_NVME_FREE_GIB",
-                "KEEPARR_REQUIRE_MERGERFS",
+                "TENDD_STORAGE_PATH",
+                "TENDD_MERGED_PATH",
+                "TENDD_MIN_STORAGE_FREE_GIB",
+                "TENDD_MIN_MERGED_FREE_GIB",
+                "TENDD_SCRATCH_PATH",
+                "TENDD_NVME_PATH",
+                "TENDD_MIN_SCRATCH_FREE_GIB",
+                "TENDD_MIN_NVME_FREE_GIB",
+                "TENDD_REQUIRE_MERGERFS",
             ):
                 os.environ.pop(k, None)
 
@@ -145,25 +145,25 @@ class GuardsAndConfigTests(unittest.TestCase):
             self.assertEqual(default_cfg.scratch_path, "")
             self.assertFalse(default_cfg.require_mergerfs)
 
-            os.environ["KEEPARR_STORAGE_PATH"] = "/data/media"
-            os.environ["KEEPARR_MIN_STORAGE_FREE_GIB"] = "250"
-            os.environ["KEEPARR_SCRATCH_PATH"] = "/data/scratch"
-            os.environ["KEEPARR_MIN_SCRATCH_FREE_GIB"] = "40"
+            os.environ["TENDD_STORAGE_PATH"] = "/data/media"
+            os.environ["TENDD_MIN_STORAGE_FREE_GIB"] = "250"
+            os.environ["TENDD_SCRATCH_PATH"] = "/data/scratch"
+            os.environ["TENDD_MIN_SCRATCH_FREE_GIB"] = "40"
             generic_cfg = Config.from_env()
             self.assertEqual(generic_cfg.storage_path, "/data/media")
             self.assertEqual(generic_cfg.min_storage_free_gib, 250.0)
             self.assertEqual(generic_cfg.scratch_path, "/data/scratch")
             self.assertEqual(generic_cfg.min_scratch_free_gib, 40.0)
 
-            os.environ.pop("KEEPARR_STORAGE_PATH")
-            os.environ.pop("KEEPARR_MIN_STORAGE_FREE_GIB")
-            os.environ.pop("KEEPARR_SCRATCH_PATH")
-            os.environ.pop("KEEPARR_MIN_SCRATCH_FREE_GIB")
-            os.environ["KEEPARR_MERGED_PATH"] = "/merged"
-            os.environ["KEEPARR_MIN_MERGED_FREE_GIB"] = "500"
-            os.environ["KEEPARR_NVME_PATH"] = "/nvme"
-            os.environ["KEEPARR_MIN_NVME_FREE_GIB"] = "80"
-            os.environ["KEEPARR_REQUIRE_MERGERFS"] = "1"
+            os.environ.pop("TENDD_STORAGE_PATH")
+            os.environ.pop("TENDD_MIN_STORAGE_FREE_GIB")
+            os.environ.pop("TENDD_SCRATCH_PATH")
+            os.environ.pop("TENDD_MIN_SCRATCH_FREE_GIB")
+            os.environ["TENDD_MERGED_PATH"] = "/merged"
+            os.environ["TENDD_MIN_MERGED_FREE_GIB"] = "500"
+            os.environ["TENDD_NVME_PATH"] = "/nvme"
+            os.environ["TENDD_MIN_NVME_FREE_GIB"] = "80"
+            os.environ["TENDD_REQUIRE_MERGERFS"] = "1"
             legacy_cfg = Config.from_env()
             self.assertEqual(legacy_cfg.storage_path, "/merged")
             self.assertEqual(legacy_cfg.min_storage_free_gib, 500.0)

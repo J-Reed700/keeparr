@@ -1,7 +1,7 @@
-# keeparr — Orthogonal missing-media acquisition and queue self-healer for *arr.
+# tendd — Orthogonal missing-media acquisition and queue self-healer for *arr.
 FROM python:3.12-alpine
 
-LABEL org.opencontainers.image.title="keeparr" \
+LABEL org.opencontainers.image.title="tendd" \
       org.opencontainers.image.description="Resilient, orthogonal missing-media planner and queue self-healer for Sonarr and Radarr"
 
 WORKDIR /app
@@ -10,10 +10,10 @@ COPY requirements.txt /app/requirements.txt
 RUN apk add --no-cache tzdata \
     && pip install --no-cache-dir --root-user-action=ignore -r /app/requirements.txt
 
-COPY keeparr/ /app/keeparr/
+COPY tendd/ /app/tendd/
 
-RUN printf '#!/bin/sh\nexec python3 -m keeparr.cli "$@"\n' > /usr/local/bin/keeparr \
-    && chmod +x /usr/local/bin/keeparr
+RUN printf '#!/bin/sh\nexec python3 -m tendd.cli "$@"\n' > /usr/local/bin/tendd \
+    && chmod +x /usr/local/bin/tendd
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app
@@ -21,6 +21,6 @@ ENV PYTHONUNBUFFERED=1 \
 EXPOSE 8095
 
 HEALTHCHECK --interval=60s --timeout=15s --start-period=30s --retries=3 \
-    CMD ["keeparr", "health"]
+    CMD ["tendd", "health"]
 
-ENTRYPOINT ["python3", "-m", "keeparr.scheduler"]
+ENTRYPOINT ["python3", "-m", "tendd.scheduler"]

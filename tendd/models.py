@@ -232,7 +232,7 @@ class GuardCheck:
 
 @dataclass
 class CycleReport:
-    """Structured summary of one complete keeparr pass."""
+    """Structured summary of one complete tendd pass."""
 
     started_at: float
     finished_at: float = 0.0

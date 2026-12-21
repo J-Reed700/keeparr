@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from keeparr.config import Config
+from tendd.config import Config
 
 HEARTBEAT_FILENAME = "heartbeat.json"
 MAX_CONSECUTIVE_FAILURES = 5

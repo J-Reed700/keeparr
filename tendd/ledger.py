@@ -12,8 +12,8 @@ import sqlite3
 import time
 from typing import Any
 
-from keeparr.config import Config
-from keeparr.models import UnitState
+from tendd.config import Config
+from tendd.models import UnitState
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -102,7 +102,7 @@ def compute_backoff_seconds(
 
 
 class Ledger:
-    """Persistent SQLite WAL store for keeparr."""
+    """Persistent SQLite WAL store for tendd."""
 
     def __init__(
         self,
@@ -130,7 +130,7 @@ class Ledger:
                 self._conn.execute("PRAGMA busy_timeout=5000")
 
     def _migrate(self) -> None:
-        """Additive schema migrations for existing keeparr.db files."""
+        """Additive schema migrations for existing tendd.db files."""
         work_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(work_units)").fetchall()}
         if "failing_at_search" not in work_cols:
             self._conn.execute("ALTER TABLE work_units ADD COLUMN failing_at_search TEXT NOT NULL DEFAULT ''")

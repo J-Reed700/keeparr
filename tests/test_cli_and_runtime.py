@@ -8,12 +8,12 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
-from keeparr import cli
-from keeparr.adapters.base import ArrClientError
-from keeparr.config import Config
-from keeparr.ledger import Ledger
-from keeparr.models import QueueRelease
-from keeparr.runtime import ledger_path, open_ledger
+from tendd import cli
+from tendd.adapters.base import ArrClientError
+from tendd.config import Config
+from tendd.ledger import Ledger
+from tendd.models import QueueRelease
+from tendd.runtime import ledger_path, open_ledger
 
 
 class CliAndRuntimeTests(unittest.TestCase):
@@ -30,7 +30,7 @@ class CliAndRuntimeTests(unittest.TestCase):
             with self.subTest(download_id=repr(raw_id)):
                 err_buf = io.StringIO()
                 with (
-                    patch("keeparr.cli.open_adapters", side_effect=AssertionError("must not open adapters")),
+                    patch("tendd.cli.open_adapters", side_effect=AssertionError("must not open adapters")),
                     redirect_stderr(err_buf),
                 ):
                     rc = cli.cmd_dismiss(cfg, raw_id, blocklist=False, remove_from_client=True)
@@ -73,7 +73,7 @@ class CliAndRuntimeTests(unittest.TestCase):
                     yield [adapter]
 
                 err_buf = io.StringIO()
-                with patch("keeparr.cli.open_adapters", _fake_open_adapters), redirect_stderr(err_buf):
+                with patch("tendd.cli.open_adapters", _fake_open_adapters), redirect_stderr(err_buf):
                     rc = cli.cmd_dismiss(Config(), "abc123", blocklist=True, remove_from_client=True)
                 self.assertEqual(rc, 1)
                 self.assertIn("Failed to dismiss 'abc123'", err_buf.getvalue())

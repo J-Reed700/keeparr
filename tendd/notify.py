@@ -8,11 +8,11 @@ from urllib.parse import urlsplit
 
 import requests
 
-from keeparr.config import Config
-from keeparr.ledger import Ledger
-from keeparr.models import scrub_secrets
+from tendd.config import Config
+from tendd.ledger import Ledger
+from tendd.models import scrub_secrets
 
-log = logging.getLogger("keeparr.notify")
+log = logging.getLogger("tendd.notify")
 
 
 def _webhook_url_secrets(url: str) -> tuple[str, ...]:
@@ -77,7 +77,7 @@ def send_alert(
 
     try:
         ledger.mark_notified(alert_key, now=now)
-        ledger.record_audit("notify", "keeparr", alert_key, "alert_sent", False, title, now=now)
+        ledger.record_audit("notify", "tendd", alert_key, "alert_sent", False, title, now=now)
     except Exception as exc:  # noqa: BLE001 - alert was already delivered; surface bookkeeping failure
         safe_msg = scrub_secrets(str(exc), _webhook_url_secrets(cfg.notify_webhook_url))
         log.warning("notify delivered for %s but ledger bookkeeping failed: %s", alert_key, safe_msg)

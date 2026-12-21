@@ -1,4 +1,4 @@
-"""Operator CLI (`keeparr <command>`)."""
+"""Operator CLI (`tendd <command>`)."""
 
 from __future__ import annotations
 
@@ -7,14 +7,14 @@ import json
 import logging
 import sys
 
-from keeparr import __version__
-from keeparr.adapters.base import ArrClientError
-from keeparr.config import Config
-from keeparr.heartbeat import evaluate_health
-from keeparr.runtime import build_ledger, configure_logging, open_adapters, open_ledger, run_once
-from keeparr.views import human_review_items
+from tendd import __version__
+from tendd.adapters.base import ArrClientError
+from tendd.config import Config
+from tendd.heartbeat import evaluate_health
+from tendd.runtime import build_ledger, configure_logging, open_adapters, open_ledger, run_once
+from tendd.views import human_review_items
 
-log = logging.getLogger("keeparr.cli")
+log = logging.getLogger("tendd.cli")
 
 
 def cmd_health(cfg: Config) -> int:
@@ -89,7 +89,7 @@ def cmd_review(cfg: Config) -> int:
         print(f"   download_id: {it['download_id']}")
         print(f"   output_path: {it.get('output_path') or '(none)'}")
         print(f"   reason:      {it['reason']}")
-    print("\nTo remove one: keeparr dismiss <download_id> [--blocklist] [--keep-client]")
+    print("\nTo remove one: tendd dismiss <download_id> [--blocklist] [--keep-client]")
     return 0
 
 
@@ -157,7 +157,7 @@ def cmd_reset(cfg: Config, unit_key: str | None, all_units: bool, service: str |
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="keeparr", description="keeparr operator CLI")
+    parser = argparse.ArgumentParser(prog="tendd", description="tendd operator CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("health", help="Docker HEALTHCHECK probe")
@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("review", help="List queue items awaiting human review")
 
     p_dis = sub.add_parser("dismiss", help="Remove a specific queue release by download_id (or prefix)")
-    p_dis.add_argument("download_id", help="download_id or unique prefix from `keeparr review`")
+    p_dis.add_argument("download_id", help="download_id or unique prefix from `tendd review`")
     p_dis.add_argument("--blocklist", action="store_true", help="Blocklist release in *arr")
     p_dis.add_argument("--keep-client", action="store_true", help="Keep files in SABnzbd/qBittorrent")
 

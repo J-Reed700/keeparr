@@ -12,51 +12,51 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
-from keeparr.config import Config
-from keeparr.heartbeat import evaluate_health, write_heartbeat
-from keeparr.ledger import Ledger
-from keeparr.server import _KeeparrHTTPServer, make_handler
-from keeparr.views import _format_hb_timestamp, human_review_items, render_dashboard, render_prometheus_metrics
+from tendd.config import Config
+from tendd.heartbeat import evaluate_health, write_heartbeat
+from tendd.ledger import Ledger
+from tendd.server import _TenddHTTPServer, make_handler
+from tendd.views import _format_hb_timestamp, human_review_items, render_dashboard, render_prometheus_metrics
 
 LAYER_OF = {
-    "keeparr": 0,
-    "keeparr.models": 0,
-    "keeparr.config": 0,
-    "keeparr.ledger": 1,
-    "keeparr.heartbeat": 1,
-    "keeparr.triage": 1,
-    "keeparr.planner": 1,
-    "keeparr.views": 1,
-    "keeparr.adapters": 2,
-    "keeparr.adapters.base": 2,
-    "keeparr.adapters.clients": 2,
-    "keeparr.adapters.sonarr": 2,
-    "keeparr.adapters.radarr": 2,
-    "keeparr.guards": 2,
-    "keeparr.notify": 2,
-    "keeparr.pipeline": 3,
-    "keeparr.runtime": 3,
-    "keeparr.server": 4,
-    "keeparr.cli": 4,
-    "keeparr.scheduler": 4,
+    "tendd": 0,
+    "tendd.models": 0,
+    "tendd.config": 0,
+    "tendd.ledger": 1,
+    "tendd.heartbeat": 1,
+    "tendd.triage": 1,
+    "tendd.planner": 1,
+    "tendd.views": 1,
+    "tendd.adapters": 2,
+    "tendd.adapters.base": 2,
+    "tendd.adapters.clients": 2,
+    "tendd.adapters.sonarr": 2,
+    "tendd.adapters.radarr": 2,
+    "tendd.guards": 2,
+    "tendd.notify": 2,
+    "tendd.pipeline": 3,
+    "tendd.runtime": 3,
+    "tendd.server": 4,
+    "tendd.cli": 4,
+    "tendd.scheduler": 4,
 }
 
 # Every same-layer dependency must be explicitly justified and acyclic.
 ALLOWED_SAME_LAYER_EDGES: frozenset[tuple[str, str]] = frozenset(
     {
         # Layer 2: adapters package re-exports and shared base helpers; guards depend only on base protocols
-        ("keeparr.adapters", "keeparr.adapters.base"),
-        ("keeparr.adapters", "keeparr.adapters.clients"),
-        ("keeparr.adapters", "keeparr.adapters.sonarr"),
-        ("keeparr.adapters", "keeparr.adapters.radarr"),
-        ("keeparr.adapters.clients", "keeparr.adapters.base"),
-        ("keeparr.adapters.sonarr", "keeparr.adapters.base"),
-        ("keeparr.adapters.radarr", "keeparr.adapters.base"),
-        ("keeparr.guards", "keeparr.adapters.base"),
+        ("tendd.adapters", "tendd.adapters.base"),
+        ("tendd.adapters", "tendd.adapters.clients"),
+        ("tendd.adapters", "tendd.adapters.sonarr"),
+        ("tendd.adapters", "tendd.adapters.radarr"),
+        ("tendd.adapters.clients", "tendd.adapters.base"),
+        ("tendd.adapters.sonarr", "tendd.adapters.base"),
+        ("tendd.adapters.radarr", "tendd.adapters.base"),
+        ("tendd.guards", "tendd.adapters.base"),
         # Layer 3: runtime wires adapters + ledger into pipeline
-        ("keeparr.runtime", "keeparr.pipeline"),
+        ("tendd.runtime", "tendd.pipeline"),
         # Layer 4: scheduler supervises HTTP server
-        ("keeparr.scheduler", "keeparr.server"),
+        ("tendd.scheduler", "tendd.server"),
     }
 )
 
@@ -69,15 +69,15 @@ def _module_name(pkg_root: Path, file_path: Path) -> str:
     return ".".join(parts)
 
 
-def _extract_keeparr_imports(mod: str, is_pkg_init: bool, tree: ast.AST) -> set[str]:
-    """Extract all `keeparr*` module targets imported by `tree`, including `from . import foo`."""
+def _extract_tendd_imports(mod: str, is_pkg_init: bool, tree: ast.AST) -> set[str]:
+    """Extract all `tendd*` module targets imported by `tree`, including `from . import foo`."""
     pkg = mod if is_pkg_init else mod.rsplit(".", 1)[0]
     targets: set[str] = set()
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.startswith("keeparr"):
+                if alias.name.startswith("tendd"):
                     targets.add(alias.name)
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0:
@@ -99,7 +99,7 @@ def _extract_keeparr_imports(mod: str, is_pkg_init: bool, tree: ast.AST) -> set[
                             targets.add(cand)
                         elif anchor in LAYER_OF:
                             targets.add(anchor)
-            elif node.module and node.module.startswith("keeparr"):
+            elif node.module and node.module.startswith("tendd"):
                 targets.add(node.module)
                 for alias in node.names:
                     sub = f"{node.module}.{alias.name}"
@@ -139,7 +139,7 @@ def _find_cycles(graph: dict[str, set[str]]) -> list[list[str]]:
 class ArchitectureTests(unittest.TestCase):
     def test_strict_acyclic_layer_boundaries(self) -> None:
         """Enforce orthogonal layering, explicit allowlisted same-layer edges, and zero cycles."""
-        pkg_root = Path(__file__).resolve().parent.parent / "keeparr"
+        pkg_root = Path(__file__).resolve().parent.parent / "tendd"
         violations: list[str] = []
         graph: dict[str, set[str]] = {m: set() for m in LAYER_OF}
 
@@ -148,7 +148,7 @@ class ArchitectureTests(unittest.TestCase):
             self.assertIn(mod, LAYER_OF, f"Unregistered module in LAYER_OF: {mod}")
             src_layer = LAYER_OF[mod]
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            targets = _extract_keeparr_imports(mod, py_file.name == "__init__.py", tree)
+            targets = _extract_tendd_imports(mod, py_file.name == "__init__.py", tree)
             graph[mod].update(targets)
 
             for tgt in sorted(targets):
@@ -167,12 +167,12 @@ class ArchitectureTests(unittest.TestCase):
 
     def test_relative_import_extractor_handles_module_none_and_cycle_detector(self) -> None:
         tree = ast.parse("from . import base, clients\nfrom .. import config\n")
-        found = _extract_keeparr_imports("keeparr.adapters.sonarr", False, tree)
-        self.assertEqual(found, {"keeparr.adapters.base", "keeparr.adapters.clients", "keeparr.config"})
+        found = _extract_tendd_imports("tendd.adapters.sonarr", False, tree)
+        self.assertEqual(found, {"tendd.adapters.base", "tendd.adapters.clients", "tendd.config"})
 
         pkg_tree = ast.parse("from . import base\n")
-        pkg_found = _extract_keeparr_imports("keeparr.adapters", True, pkg_tree)
-        self.assertEqual(pkg_found, {"keeparr.adapters.base"})
+        pkg_found = _extract_tendd_imports("tendd.adapters", True, pkg_tree)
+        self.assertEqual(pkg_found, {"tendd.adapters.base"})
 
         cycles = _find_cycles({"a": {"b"}, "b": {"c"}, "c": {"a"}})
         self.assertTrue(cycles)
@@ -229,7 +229,7 @@ class ArchitectureTests(unittest.TestCase):
 
         # Dashboard/Prometheus rendering must not crash on an unrepresentable timestamp either
         huge = {"ts": 10**400}
-        self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", render_prometheus_metrics(Config(), {}, {}, huge))
+        self.assertIn("tendd_last_pass_timestamp_seconds 0\n", render_prometheus_metrics(Config(), {}, {}, huge))
         self.assertIn("invalid", render_dashboard(Config(), {}, {}, huge))
 
     def test_heartbeat_and_views_reject_falsy_non_numeric_and_boolean_values(self) -> None:
@@ -269,7 +269,7 @@ class ArchitectureTests(unittest.TestCase):
                 self.assertIn("Last pass: invalid", dash)
                 self.assertNotIn("Last pass: never", dash)
                 prom = render_prometheus_metrics(Config(), {}, {}, {"ts": bad})
-                self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", prom)
+                self.assertIn("tendd_last_pass_timestamp_seconds 0\n", prom)
 
         with self.subTest(invalid_ts="-1"):
             self.assertEqual(_format_hb_timestamp(-1), "invalid")
@@ -328,12 +328,12 @@ class ArchitectureTests(unittest.TestCase):
         self.assertIn("SHADOW (APPLY=0)", html_doc)
         self.assertIn("Show &lt;S01&gt;", html_doc)
         self.assertIn("&lt;ok&gt;", html_doc)
-        self.assertIn("keeparr dismiss &lt;id&gt;", html_doc)
-        self.assertNotIn("docker exec keeparr", html_doc)
+        self.assertIn("tendd dismiss &lt;id&gt;", html_doc)
+        self.assertNotIn("docker exec tendd", html_doc)
 
         prom = render_prometheus_metrics(cfg, report, stats, hb)
-        self.assertIn('keeparr_missing_units{service="sonarr\\"1"} 3', prom)
-        self.assertIn("keeparr_live_searches_24h 5", prom)
+        self.assertIn('tendd_missing_units{service="sonarr\\"1"} 3', prom)
+        self.assertIn("tendd_live_searches_24h 5", prom)
 
         # Verify Prometheus metric families are grouped contiguously (not interleaved across services)
         multi_report = {
@@ -345,8 +345,8 @@ class ArchitectureTests(unittest.TestCase):
             "triage_counts": {"active_ok": 2, "human_review": 1},
         }
         multi_prom = render_prometheus_metrics(cfg, multi_report, stats, hb)
-        self.assertIn("# TYPE keeparr_missing_units gauge", multi_prom)
-        self.assertIn("# TYPE keeparr_triage_releases gauge", multi_prom)
+        self.assertIn("# TYPE tendd_missing_units gauge", multi_prom)
+        self.assertIn("# TYPE tendd_triage_releases gauge", multi_prom)
         metric_order = [
             line.split("{", 1)[0].split(" ", 1)[0]
             for line in multi_prom.splitlines()
@@ -368,9 +368,9 @@ class ArchitectureTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;", bad_html)
         self.assertNotIn("<script>", bad_html)
         bad_prom = render_prometheus_metrics(cfg, report, stats, bad_hb)
-        self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", bad_prom)
+        self.assertIn("tendd_last_pass_timestamp_seconds 0\n", bad_prom)
         nan_prom = render_prometheus_metrics(cfg, report, stats, {"ts": "nan"})
-        self.assertIn("keeparr_last_pass_timestamp_seconds 0\n", nan_prom)
+        self.assertIn("tendd_last_pass_timestamp_seconds 0\n", nan_prom)
         with tempfile.TemporaryDirectory() as td:
             write_heartbeat(td, bad_hb)
             bad_status = evaluate_health(Config(state_dir=td), now=1_700_000_000.0)
@@ -390,19 +390,19 @@ class ArchitectureTests(unittest.TestCase):
                 self.assertEqual(mock_mig.call_count, 1)
                 self.assertEqual(handler_cls.timeout, 15.0)
                 # Subsequent read-only Ledger opens (as used by do_GET) must NOT run _migrate()
-                with Ledger(Path(td) / "keeparr.db", initialize=False, read_only=True) as ro:
+                with Ledger(Path(td) / "tendd.db", initialize=False, read_only=True) as ro:
                     ro.summary_stats()
                 self.assertEqual(mock_mig.call_count, 1)
 
     def test_server_unknown_path_returns_404_without_opening_ledger(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg = Config(state_dir=td)
-            srv = _KeeparrHTTPServer(("127.0.0.1", 0), make_handler(cfg))
+            srv = _TenddHTTPServer(("127.0.0.1", 0), make_handler(cfg))
             port = srv.server_address[1]
             thread = threading.Thread(target=srv.serve_forever, daemon=True)
             thread.start()
             try:
-                with patch("keeparr.server.build_ledger", side_effect=AssertionError("must not open ledger")) as mocked:
+                with patch("tendd.server.build_ledger", side_effect=AssertionError("must not open ledger")) as mocked:
                     for path in ("/unknown", "/does-not-exist?foo=bar"):
                         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                         try:
@@ -425,7 +425,7 @@ class ArchitectureTests(unittest.TestCase):
                     conn.close()
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(content_type, "text/plain; version=0.0.4; charset=utf-8")
-                self.assertIn("keeparr_apply_mode ", metrics_body)
+                self.assertIn("tendd_apply_mode ", metrics_body)
             finally:
                 srv.shutdown()
                 srv.server_close()

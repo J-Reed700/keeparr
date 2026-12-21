@@ -10,10 +10,10 @@ from typing import Any, Protocol, Self
 
 import requests
 
-from keeparr.config import Config
-from keeparr.models import ManualImportCandidate, QueueRelease, TorrentHealth, WorkUnit, scrub_secrets
+from tendd.config import Config
+from tendd.models import ManualImportCandidate, QueueRelease, TorrentHealth, WorkUnit, scrub_secrets
 
-log = logging.getLogger("keeparr.adapters")
+log = logging.getLogger("tendd.adapters")
 
 
 class ArrClientError(RuntimeError):

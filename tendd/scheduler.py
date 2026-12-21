@@ -8,13 +8,13 @@ import subprocess
 import sys
 import time
 
-from keeparr import __version__
-from keeparr.config import Config
-from keeparr.heartbeat import write_heartbeat
-from keeparr.runtime import configure_logging
-from keeparr.server import start_http_server
+from tendd import __version__
+from tendd.config import Config
+from tendd.heartbeat import write_heartbeat
+from tendd.runtime import configure_logging
+from tendd.server import start_http_server
 
-log = logging.getLogger("keeparr.scheduler")
+log = logging.getLogger("tendd.scheduler")
 
 
 def main() -> int:
@@ -32,7 +32,7 @@ def main() -> int:
 
     mode = "LIVE (APPLY=1)" if cfg.apply else "SHADOW (APPLY=0)"
     log.info(
-        "keeparr v%s starting | mode=%s | interval=%ds | deadline=%ds",
+        "tendd v%s starting | mode=%s | interval=%ds | deadline=%ds",
         __version__,
         mode,
         cfg.interval_seconds,
@@ -52,7 +52,7 @@ def main() -> int:
             rc = 0
             try:
                 proc = subprocess.run(
-                    [sys.executable, "-m", "keeparr.cli", "run", "--quiet-json"],
+                    [sys.executable, "-m", "tendd.cli", "run", "--quiet-json"],
                     timeout=cfg.pass_deadline_seconds,
                     check=False,
                 )

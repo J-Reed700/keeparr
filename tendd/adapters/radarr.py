@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from keeparr.config import Config
-from keeparr.models import UnitKind, WorkUnit
+from tendd.config import Config
+from tendd.models import UnitKind, WorkUnit
 
 from .base import BaseArrAdapter, HttpClient, parse_iso_epoch
 

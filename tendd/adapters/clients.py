@@ -7,12 +7,12 @@ from typing import Any, Self
 
 import requests
 
-from keeparr.config import Config
-from keeparr.models import TorrentHealth, normalize_title, scrub_secrets
+from tendd.config import Config
+from tendd.models import TorrentHealth, normalize_title, scrub_secrets
 
 from .base import ArrClientError, HttpClient
 
-log = logging.getLogger("keeparr.adapters.clients")
+log = logging.getLogger("tendd.adapters.clients")
 
 
 class _HttpOracleClient:

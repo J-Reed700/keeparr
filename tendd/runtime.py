@@ -7,7 +7,7 @@ from contextlib import ExitStack, contextmanager
 import logging
 from pathlib import Path
 
-from keeparr.adapters import (
+from tendd.adapters import (
     ArrAdapter,
     JellyfinClient,
     ProwlarrClient,
@@ -16,10 +16,10 @@ from keeparr.adapters import (
     SabnzbdClient,
     SonarrAdapter,
 )
-from keeparr.config import Config
-from keeparr.ledger import Ledger
-from keeparr.models import CycleReport
-from keeparr.pipeline import run_pass
+from tendd.config import Config
+from tendd.ledger import Ledger
+from tendd.models import CycleReport
+from tendd.pipeline import run_pass
 
 
 def configure_logging(level_name: str) -> None:
@@ -31,7 +31,7 @@ def configure_logging(level_name: str) -> None:
 
 
 def ledger_path(cfg: Config) -> Path:
-    return Path(cfg.state_dir) / "keeparr.db"
+    return Path(cfg.state_dir) / "tendd.db"
 
 
 def build_ledger(cfg: Config, *, initialize: bool = True, read_only: bool = False) -> Ledger:

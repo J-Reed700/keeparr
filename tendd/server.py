@@ -8,16 +8,16 @@ import logging
 import threading
 from typing import Any
 
-from keeparr import __version__
-from keeparr.config import Config
-from keeparr.heartbeat import evaluate_health, read_heartbeat
-from keeparr.runtime import build_ledger
-from keeparr.views import render_dashboard, render_prometheus_metrics
+from tendd import __version__
+from tendd.config import Config
+from tendd.heartbeat import evaluate_health, read_heartbeat
+from tendd.runtime import build_ledger
+from tendd.views import render_dashboard, render_prometheus_metrics
 
-log = logging.getLogger("keeparr.server")
+log = logging.getLogger("tendd.server")
 
 
-class _KeeparrHTTPServer(ThreadingHTTPServer):
+class _TenddHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
@@ -123,8 +123,8 @@ def make_handler(cfg: Config) -> type[BaseHTTPRequestHandler]:
 
 
 def start_http_server(cfg: Config) -> ThreadingHTTPServer:
-    srv = _KeeparrHTTPServer((cfg.http_host, cfg.http_port), make_handler(cfg))
-    t = threading.Thread(target=srv.serve_forever, name="keeparr-http", daemon=True)
+    srv = _TenddHTTPServer((cfg.http_host, cfg.http_port), make_handler(cfg))
+    t = threading.Thread(target=srv.serve_forever, name="tendd-http", daemon=True)
     t.start()
     log.info("HTTP status server listening on http://%s:%d", cfg.http_host, cfg.http_port)
     return srv
