@@ -9,10 +9,10 @@ import threading
 from typing import Any
 
 from tendd import __version__
-from tendd.config import Config
-from tendd.heartbeat import evaluate_health, read_heartbeat
-from tendd.runtime import build_ledger
-from tendd.views import render_dashboard, render_prometheus_metrics
+from tendd.app.runtime import build_ledger
+from tendd.domain.config import Config
+from tendd.engine.heartbeat import evaluate_health, read_heartbeat
+from tendd.engine.views import render_dashboard, render_prometheus_metrics
 
 log = logging.getLogger("tendd.server")
 

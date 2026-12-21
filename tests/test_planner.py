@@ -3,10 +3,9 @@ from __future__ import annotations
 import unittest
 
 from tendd.adapters.sonarr import is_daily_or_talk_show
-from tendd.config import Config
-from tendd.ledger import UnitState
-from tendd.models import PriorityTier, UnitKind, WorkUnit
-from tendd.planner import build_search_plan, classify_tier
+from tendd.domain.config import Config
+from tendd.domain.models import PriorityTier, UnitKind, UnitState, WorkUnit
+from tendd.engine.planner import build_search_plan, classify_tier
 
 
 def _unit(

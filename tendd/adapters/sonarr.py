@@ -7,8 +7,8 @@ import logging
 import time
 from typing import Any
 
-from tendd.config import Config
-from tendd.models import ManualImportCandidate, UnitKind, WorkUnit
+from tendd.domain.config import Config
+from tendd.domain.models import ManualImportCandidate, UnitKind, WorkUnit
 
 from .base import (
     ArrClientError,

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import unittest
 
-from tendd.config import Config
-from tendd.models import ManualImportCandidate, QueueRelease, TorrentHealth, TriageKind
-from tendd.triage import (
+from tendd.domain.config import Config
+from tendd.domain.models import ManualImportCandidate, QueueRelease, TorrentHealth, TriageKind
+from tendd.engine.triage import (
     _retry_or_escalate,
     _rule_fallback_stalled,
     _rule_malware_trap,

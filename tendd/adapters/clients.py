@@ -7,8 +7,8 @@ from typing import Any, Self
 
 import requests
 
-from tendd.config import Config
-from tendd.models import TorrentHealth, normalize_title, scrub_secrets
+from tendd.domain.config import Config
+from tendd.domain.models import TorrentHealth, normalize_title, scrub_secrets
 
 from .base import ArrClientError, HttpClient
 

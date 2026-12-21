@@ -10,8 +10,8 @@ from __future__ import annotations
 from collections import Counter
 import time
 
-from tendd.config import Config
-from tendd.models import PlannedSearch, PriorityTier, UnitKind, UnitState, WorkUnit, normalize_title
+from tendd.domain.config import Config
+from tendd.domain.models import PlannedSearch, PriorityTier, UnitKind, UnitState, WorkUnit, normalize_title
 
 
 def _plan_sort_key(item: PlannedSearch) -> tuple[int, float, str]:

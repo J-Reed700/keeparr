@@ -9,10 +9,10 @@ import sys
 
 from tendd import __version__
 from tendd.adapters.base import ArrClientError
-from tendd.config import Config
-from tendd.heartbeat import evaluate_health
-from tendd.runtime import build_ledger, configure_logging, open_adapters, open_ledger, run_once
-from tendd.views import human_review_items
+from tendd.app.runtime import build_ledger, configure_logging, open_adapters, open_ledger, run_once
+from tendd.domain.config import Config
+from tendd.engine.heartbeat import evaluate_health
+from tendd.engine.views import human_review_items
 
 log = logging.getLogger("tendd.cli")
 

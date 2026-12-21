@@ -9,9 +9,9 @@ import sys
 import time
 
 from tendd import __version__
-from tendd.config import Config
-from tendd.heartbeat import write_heartbeat
-from tendd.runtime import configure_logging
+from tendd.app.runtime import configure_logging
+from tendd.domain.config import Config
+from tendd.engine.heartbeat import write_heartbeat
 from tendd.server import start_http_server
 
 log = logging.getLogger("tendd.scheduler")

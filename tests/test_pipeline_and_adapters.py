@@ -10,13 +10,13 @@ from requests.adapters import BaseAdapter
 
 from tendd.adapters.base import ArrClientError, HttpClient, inspect_arr_manual_import, path_inside
 from tendd.adapters.clients import ProwlarrClient, QbitClient
+from tendd.adapters.notify import send_alert
 from tendd.adapters.radarr import RadarrAdapter
 from tendd.adapters.sonarr import SonarrAdapter
-from tendd.config import Config
-from tendd.ledger import Ledger
-from tendd.models import CycleReport, GuardCheck, ManualImportCandidate, QueueRelease, TorrentHealth, TriageKind, UnitKind, WorkUnit
-from tendd.notify import send_alert
-from tendd.pipeline import _triage_adapter_queue, run_pass
+from tendd.app.pipeline import _triage_adapter_queue, run_pass
+from tendd.domain.config import Config
+from tendd.domain.models import CycleReport, GuardCheck, ManualImportCandidate, QueueRelease, TorrentHealth, TriageKind, UnitKind, WorkUnit
+from tendd.engine.ledger import Ledger
 from unittest.mock import patch
 import requests
 
@@ -483,7 +483,7 @@ class PipelineAndAdapterTests(unittest.TestCase):
 
             alerts: list[str] = []
             with Ledger(tmp_path / "tendd.db") as ledger:
-                with patch("tendd.pipeline.send_alert", side_effect=lambda *a, **kw: alerts.append(kw["alert_key"]) or True):
+                with patch("tendd.app.pipeline.send_alert", side_effect=lambda *a, **kw: alerts.append(kw["alert_key"]) or True):
                     rep = run_pass(
                         cfg,
                         ledger,
@@ -496,8 +496,8 @@ class PipelineAndAdapterTests(unittest.TestCase):
                 self.assertIn("human_review:1", alerts)
 
                 # Verify notify.send_alert scrubs webhook secrets from warning logs
-                with patch("tendd.notify.requests.post", side_effect=requests.ConnectionError("failed url=https://ntfy.example/topic?token=TopSecret99")):
-                    with self.assertLogs("tendd.notify", level="WARNING") as logs:
+                with patch("tendd.adapters.notify.requests.post", side_effect=requests.ConnectionError("failed url=https://ntfy.example/topic?token=TopSecret99")):
+                    with self.assertLogs("tendd.adapters.notify", level="WARNING") as logs:
                         sent = send_alert(cfg, ledger, alert_key="k1", title="t", body="b", now=now)
                 self.assertFalse(sent)
                 joined = "\n".join(logs.output)
@@ -770,7 +770,7 @@ class ReviewRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = Config(state_dir=td, notify_webhook_url="https://ntfy.example/topic")
             with Ledger(Path(td) / "tendd.db") as ledger:
-                with patch("tendd.notify.requests.post", side_effect=KeyError("unexpected")):
+                with patch("tendd.adapters.notify.requests.post", side_effect=KeyError("unexpected")):
                     self.assertFalse(send_alert(cfg, ledger, alert_key="a", title="t", body="b", now=_NOW))
                 errors: list[str] = []
                 with patch.object(ledger, "can_notify", side_effect=sqlite3.OperationalError("database is locked")):
@@ -796,7 +796,7 @@ class ReviewRegressionTests(unittest.TestCase):
         )
         scenarios: list[tuple[str, Any, list[str]]] = [
             # Webhook unreachable: log only, like base -> rc 0, no consecutive-failure / unhealthy cascade
-            ("webhook_outage", patch("tendd.notify.requests.post", side_effect=outage), []),
+            ("webhook_outage", patch("tendd.adapters.notify.requests.post", side_effect=outage), []),
             # Ledger error in the cooldown check: surfaced (base exited 2 here too)
             (
                 "ledger_error",
@@ -815,7 +815,7 @@ class ReviewRegressionTests(unittest.TestCase):
                 )
                 ad = _FakeAdapter("sonarr", [], [rel])
                 with Ledger(Path(td) / "tendd.db") as ledger:
-                    with failure, self.assertLogs("tendd.notify", level="WARNING"):
+                    with failure, self.assertLogs("tendd.adapters.notify", level="WARNING"):
                         rep = run_pass(cfg, ledger, adapters=[ad], qbit=qbit, now=_NOW, storage_guard_fn=_ok_storage)
                     self.assertEqual(ad.removed, [("deadbeef", True, True)])
                     self.assertEqual(ledger.target_triage_count("sonarr", 10, now=_NOW), 1)
@@ -833,8 +833,8 @@ class ReviewRegressionTests(unittest.TestCase):
             cfg = Config(state_dir=td, notify_webhook_url=url)
             with Ledger(Path(td) / "tendd.db") as ledger:
                 errors: list[str] = []
-                with patch("tendd.notify.requests.post", side_effect=exc):
-                    with self.assertLogs("tendd.notify", level="WARNING") as logs:
+                with patch("tendd.adapters.notify.requests.post", side_effect=exc):
+                    with self.assertLogs("tendd.adapters.notify", level="WARNING") as logs:
                         sent = send_alert(cfg, ledger, alert_key="k", title="t", body="b", now=_NOW, errors=errors)
         self.assertFalse(sent)
         self.assertEqual(errors, [])
@@ -1049,13 +1049,13 @@ class ReviewRegressionTests(unittest.TestCase):
                 errors: list[str] = []
                 with Ledger(Path(td) / "tendd.db") as ledger:
                     with (
-                        patch("tendd.notify.requests.post", return_value=_OkResp()),
+                        patch("tendd.adapters.notify.requests.post", return_value=_OkResp()),
                         patch.object(
                             ledger,
                             failing_method,
                             side_effect=sqlite3.OperationalError("database is locked for /s3cret-topic"),
                         ),
-                        self.assertLogs("tendd.notify", level="WARNING") as logs,
+                        self.assertLogs("tendd.adapters.notify", level="WARNING") as logs,
                     ):
                         sent = send_alert(
                             cfg,
@@ -1117,8 +1117,8 @@ class ReviewRegressionTests(unittest.TestCase):
                 )
                 with Ledger(Path(td) / "tendd.db") as ledger:
                     with (
-                        patch("tendd.notify.requests.post", side_effect=requests.ConnectionError("down")),
-                        self.assertLogs("tendd.notify", level="WARNING"),
+                        patch("tendd.adapters.notify.requests.post", side_effect=requests.ConnectionError("down")),
+                        self.assertLogs("tendd.adapters.notify", level="WARNING"),
                     ):
                         rep = run_pass(
                             cfg,
@@ -1140,13 +1140,13 @@ class ReviewRegressionTests(unittest.TestCase):
                 )
                 with Ledger(Path(td) / "tendd.db") as ledger:
                     with (
-                        patch("tendd.notify.requests.post", return_value=_OkResp()),
+                        patch("tendd.adapters.notify.requests.post", return_value=_OkResp()),
                         patch.object(
                             ledger,
                             "mark_notified",
                             side_effect=sqlite3.OperationalError("database is locked"),
                         ),
-                        self.assertLogs("tendd.notify", level="WARNING"),
+                        self.assertLogs("tendd.adapters.notify", level="WARNING"),
                     ):
                         rep = run_pass(
                             cfg,

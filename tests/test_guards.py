@@ -6,8 +6,8 @@ import tempfile
 import unittest
 
 from tendd.adapters.base import ArrClientError
-from tendd.config import Config
-from tendd.guards import check_backpressure, check_indexers, check_storage
+from tendd.adapters.guards import check_backpressure, check_indexers, check_storage
+from tendd.domain.config import Config
 
 
 class _StubAdapter:

@@ -12,30 +12,33 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
-from tendd.config import Config
-from tendd.heartbeat import evaluate_health, write_heartbeat
-from tendd.ledger import Ledger
+from tendd.domain.config import Config
+from tendd.engine.heartbeat import evaluate_health, write_heartbeat
+from tendd.engine.ledger import Ledger
+from tendd.engine.views import _format_hb_timestamp, human_review_items, render_dashboard, render_prometheus_metrics
 from tendd.server import _TenddHTTPServer, make_handler
-from tendd.views import _format_hb_timestamp, human_review_items, render_dashboard, render_prometheus_metrics
 
 LAYER_OF = {
     "tendd": 0,
-    "tendd.models": 0,
-    "tendd.config": 0,
-    "tendd.ledger": 1,
-    "tendd.heartbeat": 1,
-    "tendd.triage": 1,
-    "tendd.planner": 1,
-    "tendd.views": 1,
+    "tendd.domain": 0,
+    "tendd.domain.models": 0,
+    "tendd.domain.config": 0,
+    "tendd.engine": 1,
+    "tendd.engine.ledger": 1,
+    "tendd.engine.heartbeat": 1,
+    "tendd.engine.triage": 1,
+    "tendd.engine.planner": 1,
+    "tendd.engine.views": 1,
     "tendd.adapters": 2,
     "tendd.adapters.base": 2,
     "tendd.adapters.clients": 2,
     "tendd.adapters.sonarr": 2,
     "tendd.adapters.radarr": 2,
-    "tendd.guards": 2,
-    "tendd.notify": 2,
-    "tendd.pipeline": 3,
-    "tendd.runtime": 3,
+    "tendd.adapters.guards": 2,
+    "tendd.adapters.notify": 2,
+    "tendd.app": 3,
+    "tendd.app.pipeline": 3,
+    "tendd.app.runtime": 3,
     "tendd.server": 4,
     "tendd.cli": 4,
     "tendd.scheduler": 4,
@@ -52,9 +55,9 @@ ALLOWED_SAME_LAYER_EDGES: frozenset[tuple[str, str]] = frozenset(
         ("tendd.adapters.clients", "tendd.adapters.base"),
         ("tendd.adapters.sonarr", "tendd.adapters.base"),
         ("tendd.adapters.radarr", "tendd.adapters.base"),
-        ("tendd.guards", "tendd.adapters.base"),
+        ("tendd.adapters.guards", "tendd.adapters.base"),
         # Layer 3: runtime wires adapters + ledger into pipeline
-        ("tendd.runtime", "tendd.pipeline"),
+        ("tendd.app.runtime", "tendd.app.pipeline"),
         # Layer 4: scheduler supervises HTTP server
         ("tendd.scheduler", "tendd.server"),
     }
@@ -141,11 +144,13 @@ class ArchitectureTests(unittest.TestCase):
         """Enforce orthogonal layering, explicit allowlisted same-layer edges, and zero cycles."""
         pkg_root = Path(__file__).resolve().parent.parent / "tendd"
         violations: list[str] = []
+        discovered: set[str] = set()
         graph: dict[str, set[str]] = {m: set() for m in LAYER_OF}
 
         for py_file in sorted(pkg_root.rglob("*.py")):
             mod = _module_name(pkg_root, py_file)
             self.assertIn(mod, LAYER_OF, f"Unregistered module in LAYER_OF: {mod}")
+            discovered.add(mod)
             src_layer = LAYER_OF[mod]
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             targets = _extract_tendd_imports(mod, py_file.name == "__init__.py", tree)
@@ -160,19 +165,46 @@ class ArchitectureTests(unittest.TestCase):
                         f"{mod} (L{src_layer}) has non-allowlisted same-layer import -> {tgt} (L{tgt_layer})"
                     )
 
+        self.assertEqual(discovered, set(LAYER_OF), "Stale entries in LAYER_OF")
         self.assertEqual(violations, [], "Layer violations detected:\n" + "\n".join(violations))
 
         cycles = _find_cycles(graph)
         self.assertEqual(cycles, [], f"Import cycles detected: {cycles}")
 
     def test_relative_import_extractor_handles_module_none_and_cycle_detector(self) -> None:
-        tree = ast.parse("from . import base, clients\nfrom .. import config\n")
+        tree = ast.parse(
+            "from . import base, clients\n"
+            "from ..domain import config\n"
+            "from ..domain.models import WorkUnit\n"
+            "from .. import domain\n"
+        )
         found = _extract_tendd_imports("tendd.adapters.sonarr", False, tree)
-        self.assertEqual(found, {"tendd.adapters.base", "tendd.adapters.clients", "tendd.config"})
+        self.assertEqual(
+            found,
+            {
+                "tendd.adapters.base",
+                "tendd.adapters.clients",
+                "tendd.domain",
+                "tendd.domain.config",
+                "tendd.domain.models",
+            },
+        )
 
         pkg_tree = ast.parse("from . import base\n")
         pkg_found = _extract_tendd_imports("tendd.adapters", True, pkg_tree)
         self.assertEqual(pkg_found, {"tendd.adapters.base"})
+
+        abs_submod_tree = ast.parse("from tendd.domain import models\n")
+        self.assertEqual(
+            _extract_tendd_imports("tendd.engine.ledger", False, abs_submod_tree),
+            {"tendd.domain", "tendd.domain.models"},
+        )
+
+        abs_sym_tree = ast.parse("from tendd.domain.models import WorkUnit\n")
+        self.assertEqual(
+            _extract_tendd_imports("tendd.engine.ledger", False, abs_sym_tree),
+            {"tendd.domain.models"},
+        )
 
         cycles = _find_cycles({"a": {"b"}, "b": {"c"}, "c": {"a"}})
         self.assertTrue(cycles)

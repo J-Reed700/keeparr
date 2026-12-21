@@ -35,28 +35,28 @@
 ```text
 Layer 4  Entrypoints     scheduler.py · server.py · cli.py
             │
-Layer 3  Orchestration   pipeline.py · runtime.py
+Layer 3  Orchestration   app/{pipeline,runtime}.py
             │
-Layer 2  I/O & Oracles   adapters/{base,sonarr,radarr,clients}.py · guards.py · notify.py
+Layer 2  I/O & Oracles   adapters/{base,sonarr,radarr,clients,guards,notify}.py
             │
-Layer 1  State & Policy  ledger.py · heartbeat.py · triage.py · planner.py · views.py
+Layer 1  State & Policy  engine/{ledger,heartbeat,triage,planner,views}.py
             │
-Layer 0  Pure Domain     models.py · config.py
+Layer 0  Pure Domain     domain/{models,config}.py
 ```
 
 ### Core Pipeline Stages
 
-1. **Pre-flight Guards (`tendd/guards.py`):** Read-only checks run before searches fire. If any guard fails, searches skip cleanly without advancing backoff timers:
+1. **Pre-flight Guards (`tendd/adapters/guards.py`):** Read-only checks run before searches fire. If any guard fails, searches skip cleanly without advancing backoff timers:
    - **Storage (opt-in):** Enforces free-space floors on `TENDD_STORAGE_PATH` and/or `TENDD_SCRATCH_PATH`, plus optional `fuse.mergerfs` verification (`TENDD_REQUIRE_MERGERFS=1`).
    - **Backpressure:** Pauses new searches when SABnzbd + qBittorrent active downloads or \*arr active commands exceed caps.
    - **Indexers:** Queries Prowlarr and halts searches when zero enabled indexers are healthy. Automatically resets search backoffs on work units searched while a now-recovered indexer was failing.
-2. **Queue Triage (`tendd/triage.py`):** Pure policy classifier:
+2. **Queue Triage (`tendd/engine/triage.py`):** Pure policy classifier:
    - `malware_trap`: Immediate 1-strike remove + blocklist for torrents containing executable/script traps (`.exe`, `.lnk`, `.scr`, `.bat`, `.ps1`, `.zipx`, etc.).
    - `ghost_missing_path`: Download `outputPath` vanished on disk → remove from client and unlock re-search.
    - `empty_import` / `stalled_or_failed`: Remove + blocklist + reset backoff (3-strike SQLite counter for 0-seed `stalledDL`/`metaDL` torrents; per-target 24h retry cap).
    - `auto_manual_import`: For `importBlocked` items present on disk, verifies **every** file stays strictly inside `outputPath`, matches the grabbed `seriesId`/`movieId`, and has zero rejections before triggering `ManualImport`.
    - `human_review`: Anything ambiguous is left untouched, listed in `/` and `tendd review`, and sent via cooldown-guarded webhook.
-3. **Tiered Priority Planner (`tendd/planner.py`):**
+3. **Tiered Priority Planner (`tendd/engine/planner.py`):**
    - **T1 (`FINISH_LINE`):** Scripted/anime seasons missing `<= 5` episodes (highest completion ratio first).
    - **T2 (`BACKFILL`):** Remaining incomplete seasons + available missing Radarr movies, with multi-service fairness (`TENDD_MIN_RADARR_PER_CYCLE=1`).
    - **T3 (`DAILY_TRICKLE`):** Daily/talk shows (catches both `seriesType=daily` and high-episode-count shows labeled `standard`), capped to `TENDD_MAX_DAILY_SHOW_SEARCHES_PER_DAY` (default `1/day`).

@@ -7,15 +7,16 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
-from tendd.adapters.base import (
+from tendd.domain.config import Config
+from tendd.domain.models import GuardCheck
+
+from .base import (
     ArrClientError,
     CommandCountOracle,
     DownloadQueueOracle,
     IndexerOracle,
     TorrentCountOracle,
 )
-from tendd.config import Config
-from tendd.models import GuardCheck
 
 
 def _mount_fstype(target: str) -> tuple[str | None, str | None]:

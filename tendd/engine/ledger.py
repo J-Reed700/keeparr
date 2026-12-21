@@ -12,8 +12,8 @@ import sqlite3
 import time
 from typing import Any
 
-from tendd.config import Config
-from tendd.models import UnitState
+from tendd.domain.config import Config
+from tendd.domain.models import UnitState
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;

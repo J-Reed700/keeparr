@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from tendd.ledger import Ledger, compute_backoff_seconds
+from tendd.engine.ledger import Ledger, compute_backoff_seconds
 
 
 class LedgerTests(unittest.TestCase):

@@ -8,11 +8,11 @@ from urllib.parse import urlsplit
 
 import requests
 
-from tendd.config import Config
-from tendd.ledger import Ledger
-from tendd.models import scrub_secrets
+from tendd.domain.config import Config
+from tendd.domain.models import scrub_secrets
+from tendd.engine.ledger import Ledger
 
-log = logging.getLogger("tendd.notify")
+log = logging.getLogger("tendd.adapters.notify")
 
 
 def _webhook_url_secrets(url: str) -> tuple[str, ...]:

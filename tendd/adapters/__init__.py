@@ -1,4 +1,4 @@
-"""External service adapters — the only layer aware of vendor HTTP APIs."""
+"""External service adapters, pre-flight guards, and notifications — the I/O layer."""
 
 from .base import (
     ArrAdapter,

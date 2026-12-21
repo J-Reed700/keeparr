@@ -8,8 +8,8 @@ import math
 from typing import Any
 
 from tendd import __version__
-from tendd.config import Config
-from tendd.models import TriageKind
+from tendd.domain.config import Config
+from tendd.domain.models import TriageKind
 
 
 def _prom_escape(value: str) -> str:

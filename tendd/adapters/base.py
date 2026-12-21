@@ -10,8 +10,8 @@ from typing import Any, Protocol, Self
 
 import requests
 
-from tendd.config import Config
-from tendd.models import ManualImportCandidate, QueueRelease, TorrentHealth, WorkUnit, scrub_secrets
+from tendd.domain.config import Config
+from tendd.domain.models import ManualImportCandidate, QueueRelease, TorrentHealth, WorkUnit, scrub_secrets
 
 log = logging.getLogger("tendd.adapters")
 

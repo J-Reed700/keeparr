@@ -5,12 +5,12 @@ import tempfile
 from typing import Any
 import unittest
 
-from tendd.config import Config
-from tendd.ledger import Ledger
-from tendd.models import GuardCheck, PriorityTier, QueueRelease, TorrentHealth, TriageKind, UnitKind, WorkUnit
-from tendd.pipeline import run_pass
-from tendd.planner import build_search_plan
-from tendd.triage import classify_release
+from tendd.app.pipeline import run_pass
+from tendd.domain.config import Config
+from tendd.domain.models import GuardCheck, PriorityTier, QueueRelease, TorrentHealth, TriageKind, UnitKind, WorkUnit
+from tendd.engine.ledger import Ledger
+from tendd.engine.planner import build_search_plan
+from tendd.engine.triage import classify_release
 
 
 class V11FeatureTests(unittest.TestCase):

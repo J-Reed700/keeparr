@@ -18,10 +18,10 @@ from tendd.adapters.base import (
     TorrentOracle,
     WatchOracle,
 )
-from tendd.config import Config
-from tendd.guards import check_backpressure, check_indexers, check_storage
-from tendd.ledger import Ledger
-from tendd.models import (
+from tendd.adapters.guards import check_backpressure, check_indexers, check_storage
+from tendd.adapters.notify import send_alert
+from tendd.domain.config import Config
+from tendd.domain.models import (
     CycleReport,
     GuardCheck,
     PlannedSearch,
@@ -31,11 +31,11 @@ from tendd.models import (
     UnitState,
     WorkUnit,
 )
-from tendd.notify import send_alert
-from tendd.planner import build_search_plan
-from tendd.triage import classify_release, is_qbit_stalled
+from tendd.engine.ledger import Ledger
+from tendd.engine.planner import build_search_plan
+from tendd.engine.triage import classify_release, is_qbit_stalled
 
-log = logging.getLogger("tendd.pipeline")
+log = logging.getLogger("tendd.app.pipeline")
 
 _LAST_FAILING_INDEXERS_KEY = "last_failing_indexers"
 _PENDING_RECOVERED_INDEXERS_KEY = "pending_recovered_indexers"

@@ -15,8 +15,8 @@ import os
 import time
 from typing import Callable
 
-from tendd.config import Config
-from tendd.models import ManualImportCandidate, QueueRelease, TorrentHealth, TriageDecision, TriageKind
+from tendd.domain.config import Config
+from tendd.domain.models import ManualImportCandidate, QueueRelease, TorrentHealth, TriageDecision, TriageKind
 
 EMPTY_IMPORT_MARKERS = (
     "no files found are eligible for import",

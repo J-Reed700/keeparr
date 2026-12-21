@@ -10,10 +10,10 @@ from unittest.mock import patch
 
 from tendd import cli
 from tendd.adapters.base import ArrClientError
-from tendd.config import Config
-from tendd.ledger import Ledger
-from tendd.models import QueueRelease
-from tendd.runtime import ledger_path, open_ledger
+from tendd.app.runtime import ledger_path, open_ledger
+from tendd.domain.config import Config
+from tendd.domain.models import QueueRelease
+from tendd.engine.ledger import Ledger
 
 
 class CliAndRuntimeTests(unittest.TestCase):
